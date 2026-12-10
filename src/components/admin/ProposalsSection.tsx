@@ -455,7 +455,7 @@ export default function ProposalsSection() {
                     <div className="mt-2 bg-beetz-gray/70 border border-beetz-dark/5 rounded-xl p-3 text-xs space-y-1">
                       {/* As respostas comerciais do produtor — decisão com tudo na mesa. */}
                       <p className="text-beetz-dark/70">
-                        💰 Repasse ao produtor: <strong>{ev.commission_percentage ?? 0}%</strong>
+                        💰 Repasse ao produtor: <strong>{ev.commission_percentage ? 100 - ev.commission_percentage : 0}%</strong>
                         {ev.min_sales_target != null && <> · Mínimo de vendas: <strong>{currency(Number(ev.min_sales_target))}</strong></>}
                         {ev.sales_amount ? <> · Estimadas: {currency(Number(ev.sales_amount))}</> : null}
                       </p>

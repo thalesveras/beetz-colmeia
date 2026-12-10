@@ -308,7 +308,9 @@ export default function ProducerNewProposal() {
         name, event_date: eventDate, location, city, status: 'Planejado', leader_id: null,
         address: address.trim() || null, flyer_url: flyerUrl,
         sales_amount: 0,
-        commission_percentage: temOperacao ? percentProdutor : 0,
+        // commission_percentage é a parte da BEETZ em todo o app (fechamento,
+        // painel, repasses). A proposta guarda o produtor como o resto.
+        commission_percentage: temOperacao ? 100 - percentProdutor : 0,
         min_sales_target: temOperacao ? minSalesTarget || null : null,
         has_other_beverage_partners: temOperacao ? hasOtherPartners : null,
         beverage_partners_notes: temOperacao && hasOtherPartners ? partnersNotes.trim() || null : null,
