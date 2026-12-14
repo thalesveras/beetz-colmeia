@@ -19,7 +19,7 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   {
     key: 'can_receive_alert_expense_reviewed',
     label: 'Sua despesa foi revisada',
-    description: 'Avisa quem lançou a despesa quando ela é aprovada, paga ou rejeitada.',
+    description: 'Avisa quem lançou a despesa quando outra pessoa a aprova, paga ou rejeita.',
     kind: 'Despesa',
     escopo: 'pessoal',
     gatilho: 'Quando a despesa muda para Aprovado, Pago ou Rejeitado.'
@@ -35,18 +35,18 @@ export const ALERT_TYPES: AlertTypeDef[] = [
   {
     key: 'can_receive_alert_staffing_new_slot',
     label: 'Vaga aberta em evento',
-    description: 'Avisa a turma quando uma vaga nova é cadastrada num evento.',
+    description: 'Avisa a turma que um evento está com vaga aberta. Um aviso por evento por dia, só para evento que ainda vai acontecer.',
     kind: 'Escala',
     escopo: 'global',
-    gatilho: 'Quando uma vaga é criada no resumo do evento.'
+    gatilho: 'Quando uma vaga é criada no resumo do evento. Não repete o mesmo evento por 24h nem avisa quem já se candidatou.'
   },
   {
     key: 'can_receive_alert_stock_low',
     label: 'Estoque abaixo do mínimo',
-    description: 'Avisa quando o saldo de um produto fica igual ou menor que o mínimo definido no catálogo.',
+    description: 'Resumo diário dos produtos com saldo igual ou menor que o mínimo definido no catálogo. Também vai para o setor Estoque.',
     kind: 'Estoque',
     escopo: 'global',
-    gatilho: 'Após qualquer movimentação, se o saldo furar o mínimo do produto.'
+    gatilho: 'Rotina diária às 9h, um aviso por pessoa com a lista dos produtos abaixo do mínimo.'
   },
   {
     key: 'can_receive_alert_event_changed',
