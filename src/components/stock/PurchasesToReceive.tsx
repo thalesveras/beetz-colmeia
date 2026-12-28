@@ -133,7 +133,7 @@ function Lista({ products, locations, events, balances, onReceived }: Props) {
             products={products} locations={locations} balances={balances} movimentos={movimentos}
             onCancelar={() => setEditando(null)}
             onNaoEDeEstoque={() => tirarDaLista(d, true)}
-            onRecusou={(texto) => { setAviso({ ok: false, texto }); carregar() }}
+            onRecusou={(texto) => { setAviso({ ok: false, texto }); carregar(); onReceived() }}
             onPronto={async (texto) => {
               setEditando(null); setAviso({ ok: true, texto })
               await carregar(); onReceived()
