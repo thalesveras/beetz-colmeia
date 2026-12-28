@@ -17,6 +17,7 @@ import BulkStockEntry from '../components/stock/BulkStockEntry'
 import ProductTimeline from '../components/stock/ProductTimeline'
 import ReservationsSection from '../components/stock/ReservationsSection'
 import InventoryCount from '../components/stock/InventoryCount'
+import EventLoadPlanner from '../components/stock/EventLoadPlanner'
 import ProductCatalog from '../components/stock/ProductCatalog'
 import { useAuth } from '../contexts/AuthContext'
 import { canEditOwnStock, canEditStock, canManageStockCatalog, canManageUsers, canViewStockTab } from '../lib/permissions'
@@ -624,6 +625,9 @@ function StockContent() {
           events={events} profiles={profiles} onClose={() => setTimelineProduct(null)}
         />
       )}
+
+      {/* Fora do "Carregando": recarregar a página ou trocar de aba não pode apagar a lista. */}
+      <EventLoadPlanner hidden={tab !== 'transferencias'} atualizar={balances} onSaved={load} />
 
       {loading ? (
         <p className="text-beetz-dark/50">Carregando...</p>
