@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Trash2, X } from 'lucide-react'
 import { deleteProductionConsumption, motivoDaFalha, updateProductionConsumption } from '../../lib/dataService'
 import type { Product, ProductionConsumption } from '../../lib/types'
@@ -34,20 +34,26 @@ export default function EditConsumptionModal({ item, products, onClose, onSaved 
   const [removing, setRemoving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  // Campos que uma tentativa que falhou pode ter gravado: vão de novo mesmo que
+  // a pessoa volte ao número de antes.
+  const tentados = useRef(new Set<string>())
+
   const parsedQty = Number(quantity.replace(',', '.')) || 0
   const parsedCost = Number(unitCost.replace(',', '.')) || 0
   const total = parsedQty * parsedCost
 
   async function handleSave() {
     if (!productId || parsedQty <= 0) { setError('Confira produto e quantidade.'); return }
+    // Vai só o que mudou: trocar a observação não mexe na baixa do estoque.
+    const antes = { product_id: item.product_id, quantity: item.quantity, unit_cost: item.unit_cost, notes: item.notes ?? null }
+    const agora = { product_id: productId, quantity: parsedQty, unit_cost: parsedCost, notes: notes.trim() || null }
+    const patch = Object.fromEntries((Object.keys(agora) as (keyof typeof agora)[])
+      .filter((k) => agora[k] !== antes[k] || tentados.current.has(k)).map((k) => [k, agora[k]]))
+    if (Object.keys(patch).length === 0) { onClose(); return }
+    Object.keys(patch).forEach((k) => tentados.current.add(k))
     setSaving(true); setError(null)
     try {
-      await updateProductionConsumption(item.id, {
-        product_id: productId,
-        quantity: parsedQty,
-        unit_cost: parsedCost,
-        notes: notes.trim() || null
-      })
+      await updateProductionConsumption(item.id, patch)
       onSaved()
       onClose()
     } catch (e: any) {

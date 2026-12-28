@@ -2694,6 +2694,23 @@ export async function syncStockFromPdv(eventId: string, createdBy: string | null
   return total
 }
 
+// Festa de mais de 15 dias que nunca teve baixa automática: vincular um nome da
+// máquina baixaria o vendido inteiro dela de uma vez. A tela pergunta antes.
+export async function festaAntigaSemBaixa(eventId: string): Promise<boolean> {
+  if (isDemoMode) return false
+  const evento = await getEventById(eventId)
+  const limite = new Date(Date.now() - 15 * 86400000).toLocaleDateString('en-CA')
+  if (!evento || (evento.end_date ?? evento.event_date) >= limite) return false
+  const { data: locs, error: locErr } = await supabase.from('stock_locations').select('id').eq('event_id', eventId).limit(1)
+  if (locErr) throw locErr
+  if (!locs?.length) return false
+  const { data, error } = await supabase.from('stock_movements').select('id')
+    .eq('stock_location_id', locs[0].id).eq('movement_type', 'Saída').eq('status', 'Ativo')
+    .in('notes', [PDV_BAIXA_NOTA, VENDIDO_BAIXA_NOTA]).limit(1)
+  if (error) throw error
+  return !data?.length
+}
+
 async function passadaDaBaixa(eventId: string, createdBy: string | null): Promise<{ total: number; mexeu: boolean }> {
   const { data: locData, error: locErr } = await supabase.from('stock_locations')
     .select('id').eq('event_id', eventId).limit(1)
@@ -3192,10 +3209,12 @@ export async function deleteProductionConsumption(id: string): Promise<void> {
   if (lerErr) throw lerErr
   const movId = (row as { stock_movement_id: string | null } | null)?.stock_movement_id
   let estornou = false
+  const excluirDeNovo = (e: unknown) =>
+    new Error(`${motivoDaFalha(e)}. O que ele baixou pode já ter voltado pro estoque. Toque em Excluir de novo pra terminar`)
   if (movId) {
     const { data: canceladas, error: movErr } = await supabase.from('stock_movements')
       .update({ status: 'Cancelado' }).eq('id', movId).eq('status', 'Ativo').select('id')
-    if (movErr) throw movErr
+    if (movErr) throw excluirDeNovo(movErr)
     estornou = !!canceladas?.length
   }
   const { data: excluidas, error } = await supabase.from('production_consumption').delete().eq('id', id).select('id')
@@ -3203,18 +3222,26 @@ export async function deleteProductionConsumption(id: string): Promise<void> {
   const { data: ainda, error: aindaErr } = await supabase.from('production_consumption').select('id').eq('id', id).maybeSingle()
   // Já não existe: a resposta se perdeu ou outro aparelho excluiu antes.
   if (!aindaErr && !ainda) return
+  // Sem saber se o registro saiu, a baixa não volta: voltaria sem consumo nenhum.
+  if (aindaErr) throw excluirDeNovo(error ?? aindaErr)
   if (estornou) {
     const { error: voltaErr } = await supabase.from('stock_movements').update({ status: 'Ativo' }).eq('id', movId)
-    if (voltaErr) {
-      throw new Error(`${motivoDaFalha(error ?? voltaErr)}. A baixa dele já saiu do estoque, tente excluir de novo`)
-    }
+    if (voltaErr) throw excluirDeNovo(error ?? voltaErr)
   }
   throw error ?? new Error('só quem lançou ou a Diretoria pode excluir. Nada mudou no estoque')
 }
 
+export interface IdsDoConsumo { consumo: string; baixa: string }
+export function novosIdsDoConsumo(): IdsDoConsumo {
+  // randomUUID não existe em aparelho antigo nem fora do https.
+  const novo = () => crypto.randomUUID?.() ?? '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) =>
+    (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16))
+  return { consumo: novo(), baixa: novo() }
+}
+
 export async function createProductionConsumption(
   input: NewProductionConsumptionInput,
-  options?: { deductFromEventStock?: boolean }
+  options: { deductFromEventStock: boolean; ids: IdsDoConsumo }
 ): Promise<ProductionConsumption> {
   if (isDemoMode) {
     const total_cost = input.quantity * input.unit_cost
@@ -3225,33 +3252,52 @@ export async function createProductionConsumption(
 
   // Baixa no estoque do evento (Consumo Interno no almoxarifado do evento,
   // criado sob demanda pela RPC). O movimento nasce ANTES pra ser vinculado.
-  let movementId: string | null = null
-  if (options?.deductFromEventStock) {
-    const { data: locId, error: locErr } = await supabase.rpc('get_or_create_event_location', { p_event: input.event_id })
-    if (locErr) throw locErr
-    const { data: mov, error: movErr } = await supabase.from('stock_movements').insert({
-      product_id: input.product_id,
-      stock_location_id: locId,
-      movement_type: 'Consumo Interno',
-      quantity: input.quantity,
-      unit_cost: input.unit_cost || null,
-      status: 'Ativo',
-      event_id: input.event_id,
-      notes: 'Consumo da produção',
-      created_by: input.created_by ?? null
-    }).select('id').single()
-    if (movErr) throw movErr
-    movementId = (mov as { id: string }).id
+  // Os ids vêm da tela e são os mesmos em toda tentativa: se a resposta se
+  // perdeu com o registro já gravado, salvar de novo acerta aquele registro (já
+  // com o número que está na tela) em vez de criar outro e cobrar duas vezes.
+  const { consumo: id, baixa: baixaId } = options.ids
+  const movementId = options.deductFromEventStock ? baixaId : null
+  try {
+    if (movementId) {
+      const { data: locId, error: locErr } = await supabase.rpc('get_or_create_event_location', { p_event: input.event_id })
+      if (locErr) throw locErr
+      const { error: movErr } = await supabase.from('stock_movements').upsert({
+        id: movementId,
+        product_id: input.product_id,
+        stock_location_id: locId,
+        movement_type: 'Consumo Interno',
+        quantity: input.quantity,
+        unit_cost: input.unit_cost || null,
+        status: 'Ativo',
+        event_id: input.event_id,
+        notes: 'Consumo da produção',
+        created_by: input.created_by ?? null
+      })
+      if (movErr) throw movErr
+    } else {
+      // Desmarcou a baixa depois de uma tentativa que pode ter baixado.
+      const { error: movErr } = await supabase.from('stock_movements').update({ status: 'Cancelado' }).eq('id', baixaId)
+      if (movErr) throw movErr
+    }
+    const { data, error } = await supabase.from('production_consumption')
+      .upsert({ ...input, id, stock_movement_id: movementId }).select().single()
+    if (error) throw error
+    return data as ProductionConsumption
+  } catch (e) {
+    // Antes de estornar a baixa, olha o que ficou no banco. Sem resposta nem
+    // pra isso, não mexe em nada: salvar de novo acerta os dois.
+    const { data, error: lerErr } = await supabase.from('production_consumption').select('*').eq('id', id).maybeSingle()
+    if (lerErr) throw e
+    const salvo = data as ProductionConsumption | null
+    if (salvo && salvo.product_id === input.product_id && salvo.quantity === input.quantity && salvo.unit_cost === input.unit_cost
+      && salvo.notes === input.notes && salvo.stock_movement_id === movementId) return salvo
+    // Não gravou: a baixa sai. Se ficou o de uma tentativa anterior, ela volta
+    // pro número dele.
+    await supabase.from('stock_movements').update(salvo?.stock_movement_id
+      ? { product_id: salvo.product_id, quantity: salvo.quantity, status: 'Ativo' }
+      : { status: 'Cancelado' }).eq('id', baixaId)
+    throw e
   }
-
-  const { data, error } = await supabase.from('production_consumption')
-    .insert({ ...input, stock_movement_id: movementId }).select().single()
-  if (error) {
-    // Consumo falhou depois da baixa: estorna o movimento pra não sumir estoque.
-    if (movementId) await supabase.from('stock_movements').update({ status: 'Cancelado' }).eq('id', movementId)
-    throw error
-  }
-  return data as ProductionConsumption
 }
 
 // ---------- Transferências solicitadas pela produção ----------

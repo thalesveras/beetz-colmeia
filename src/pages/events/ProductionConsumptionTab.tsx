@@ -3,7 +3,7 @@ import { ChevronRight, Plus } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
 import {
   createProductionConsumption, getEventStockByProduct, getProductAvgCosts,
-  listProducts, listProductionConsumption, motivoDaFalha
+  listProducts, listProductionConsumption, motivoDaFalha, novosIdsDoConsumo
 } from '../../lib/dataService'
 import type { EventStockLine } from '../../lib/dataService'
 import type { ProductionConsumption, Product } from '../../lib/types'
@@ -36,6 +36,8 @@ export default function ProductionConsumptionTab({ eventId }: { eventId: string 
   const [avgCosts, setAvgCosts] = useState<Map<string, number>>(new Map())
   const [deductStock, setDeductStock] = useState(true)
   const [notes, setNotes] = useState('')
+  // Um par de ids por formulário preenchido: tentar de novo usa os mesmos.
+  const [ids, setIds] = useState(novosIdsDoConsumo)
 
   async function load() {
     setLoading(true)
@@ -47,7 +49,14 @@ export default function ProductionConsumptionTab({ eventId }: { eventId: string 
     getProductAvgCosts().then(setAvgCosts).catch(() => undefined)
   }
 
-  useEffect(() => { load() }, [eventId])
+  useEffect(() => { setIds(novosIdsDoConsumo()); load() }, [eventId])
+
+  function limparFormulario() {
+    setProductId(''); setQuantity(1); setUnitCost(0); setNotes('')
+    setIds(novosIdsDoConsumo())
+    setShowForm(false); setError(null)
+    load()
+  }
 
   const total = items.reduce((sum, i) => sum + i.total_cost, 0)
   const productName = (id: string) => products.find((p) => p.id === id)?.name ?? '—'
@@ -60,17 +69,15 @@ export default function ProductionConsumptionTab({ eventId }: { eventId: string 
       await createProductionConsumption({
         event_id: eventId, product_id: productId, quantity, unit_cost: unitCost,
         notes: notes || null, created_by: userId
-      }, { deductFromEventStock: deductStock })
+      }, { deductFromEventStock: deductStock, ids })
     } catch (e) {
-      // O formulário continua preenchido: é só tocar em salvar de novo.
-      setError(`O consumo não foi salvo: ${motivoDaFalha(e)}.`)
+      // O formulário continua preenchido, com os mesmos ids.
+      setError(`O consumo pode não ter sido salvo: ${motivoDaFalha(e)}. Toque em salvar de novo, ele não conta em dobro.`)
       return
     } finally {
       setSaving(false)
     }
-    setProductId(''); setQuantity(1); setUnitCost(0); setNotes('')
-    setShowForm(false)
-    load()
+    limparFormulario()
   }
 
   return (
@@ -175,7 +182,7 @@ export default function ProductionConsumptionTab({ eventId }: { eventId: string 
           })()}
           {error && <p className="text-sm text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2">{error}</p>}
           <div className="flex justify-end gap-2 pt-1">
-            <button type="button" onClick={() => setShowForm(false)} className="text-sm font-semibold text-beetz-dark/50 px-4 py-2">Cancelar</button>
+            <button type="button" onClick={limparFormulario} disabled={saving} className="text-sm font-semibold text-beetz-dark/50 px-4 py-2">Cancelar</button>
             <button type="submit" disabled={saving || !productId} className="honey-gradient text-beetz-dark font-bold px-5 py-2 rounded-xl text-sm disabled:opacity-60">
               {saving ? 'Salvando...' : 'Salvar consumo'}
             </button>

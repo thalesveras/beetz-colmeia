@@ -346,7 +346,7 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
     }
     try {
       if (vinculados > 0) {
-        await baixa.rodar('Os vínculos foram salvos', 'tudo')
+        await baixa.rodar('Os vínculos foram salvos', 'tudo', true)
         await load()
         onSynced?.()
       }
@@ -364,7 +364,7 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
     setMappingKey(key)
     try {
       await mapPosNameToProduct(eventId, originalName, productId, units)
-      await baixa.rodar('O vínculo foi salvo', 'tudo')
+      await baixa.rodar('O vínculo foi salvo', 'tudo', true)
       // Sai da lista de sugestões pendentes — o contador do "Vincular todas"
       // fica honesto.
       setSuggested((prev) => {
