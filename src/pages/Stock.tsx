@@ -13,6 +13,8 @@ import {
 } from '../lib/dataService'
 import type { EventItem, Product, ProductAvgCost, Profile, StockAvailable, StockBalance, StockLocation, StockMovement, TransferRequest, TransferRequestStatus } from '../lib/types'
 import StockMovementForm from '../components/stock/StockMovementForm'
+import PurchasesToReceive from '../components/stock/PurchasesToReceive'
+import { COMPRA_DO_FINANCEIRO_NOTA } from '../lib/comprasSemEntrada'
 import BulkStockEntry from '../components/stock/BulkStockEntry'
 import ProductTimeline from '../components/stock/ProductTimeline'
 import ReservationsSection from '../components/stock/ReservationsSection'
@@ -540,7 +542,9 @@ function StockContent() {
       const cost = editCost.trim() ? Number(editCost.replace(',', '.')) || null : null
       const sync = await updateCompraMovement(m.id, { quantity: editQuantity, unit_cost: cost })
       if (sync === 'locked') {
-        alert('A despesa vinculada a esta compra já saiu de Pendente — ajuste o valor no Financeiro manualmente.')
+        alert(m.notes?.startsWith(COMPRA_DO_FINANCEIRO_NOTA)
+          ? 'Estoque corrigido. A despesa no Financeiro não mudou, porque ela é o que foi pago de verdade. Se o valor de lá estiver errado, ajuste lá.'
+          : 'A despesa vinculada a esta compra já saiu de Pendente — ajuste o valor no Financeiro manualmente.')
       }
     } else {
       await updateStockMovement(m.id, { quantity: editQuantity })
@@ -550,7 +554,12 @@ function StockContent() {
   }
 
   async function toggleStatus(m: StockMovement) {
-    await updateStockMovement(m.id, { status: m.status === 'Cancelado' ? 'Ativo' : 'Cancelado' })
+    try {
+      await updateStockMovement(m.id, { status: m.status === 'Cancelado' ? 'Ativo' : 'Cancelado' })
+    } catch (err) {
+      // O banco explica o porquê (ex.: entrada que veio da lista de compras).
+      alert((err as { message?: string } | null)?.message || 'Não foi possível mudar esta movimentação.')
+    }
     load()
   }
 
@@ -617,6 +626,8 @@ function StockContent() {
         ))}
       </div>
       <p className="text-sm text-beetz-dark/55 -mt-4">{STOCK_TABS.find((t) => t.key === tab)?.hint}</p>
+
+      {tab === 'movimentacoes' && <PurchasesToReceive products={products} locations={locations} events={events} balances={balances} onReceived={load} />}
 
       {timelineProduct && (
         <ProductTimeline

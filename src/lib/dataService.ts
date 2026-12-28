@@ -20,6 +20,7 @@ import type {
 
 // ---------- Estado em memória para o modo demonstração ----------
 import { ALERT_FLAG_KEYS } from './alerts'
+import { COMPRA_DO_FINANCEIRO_NOTA, custoUnitario, type DespesaSemEntrada, type MovimentoResumido } from './comprasSemEntrada'
 
 const demoState = {
   alertChannels: ALERT_FLAG_KEYS.map((k) => ({
@@ -1565,7 +1566,9 @@ export async function updateCompraMovement(
   if (error) return 'none'
   const exp = ((data ?? []) as { id: string; status: string; description: string | null }[])[0]
   if (!exp) return 'none'
-  if (exp.status !== 'Pendente') return 'locked'
+  // Despesa que já existia antes da Compra (ver "Compras que não entraram no
+  // estoque"): o valor dela é o que foi pago de verdade, a Compra não reescreve.
+  if (exp.status !== 'Pendente' || movement.notes?.startsWith(COMPRA_DO_FINANCEIRO_NOTA)) return 'locked'
   const description = exp.description
     ? exp.description.replace(/\(\d+(?:[.,]\d+)? un\)/, `(${patch.quantity} un)`)
     : exp.description
@@ -4686,4 +4689,93 @@ export async function markAllNotificationsRead(profileId: string): Promise<void>
     .from('notifications').update({ read_at: new Date().toISOString() })
     .eq('profile_id', profileId).is('read_at', null)
   if (error) throw error
+}
+
+// ---------- Compras que não entraram no estoque ----------
+// Despesas pagas nos últimos 60 dias que podem ser compra de estoque e não têm
+// Compra ligada, mais as Compras e os Ajustes do período (pra avisar de
+// entrada repetida) e os produtos que já foram vendidos em alguma festa.
+// Entrada feita por aqui e cancelada solta a despesa no banco, e ela volta pra
+// lista. Gente, transporte e comida da equipe já ficam no banco: são mais de
+// mil linhas e nunca são estoque.
+const CATEGORIAS_FORA_DO_ESTOQUE = ['Equipe', 'Comissão (serviço)', 'Transporte', 'Saque', 'Alimentação', 'Sincronização Pendente']
+
+export async function listPurchasesToReceive(): Promise<{
+  despesas: DespesaSemEntrada[]; movimentos: MovimentoResumido[]; jaVendidos: Set<string>
+}> {
+  const desde = (dias: number) => new Date(Date.now() - dias * 86400000).toISOString()
+  if (isDemoMode) {
+    const viva = (id: string | null | undefined) => demoState.stockMovements.some((m) => m.id === id && m.status !== 'Cancelado')
+    return {
+      despesas: demoState.expenses
+        .filter((e) => e.created_at >= desde(60) && !viva(e.stock_movement_id)
+          && e.status === 'Pago' && !CATEGORIAS_FORA_DO_ESTOQUE.includes(e.category ?? ''))
+        .map((e) => ({ stock_dismissed: false, ...e, stock_movement_id: null })),
+      movimentos: demoState.stockMovements.filter((m) => m.status !== 'Cancelado'),
+      jaVendidos: new Set(demoState.eventProducts.filter((p) => (p.sold_quantity ?? 0) > 0).map((p) => p.product_id))
+    }
+  }
+  const [exp, mov, ven] = await Promise.all([
+    supabase.from('expenses')
+      .select('id,event_id,status,category,description,quantity,unit_value,dex_fee,total,created_at,stock_movement_id,stock_dismissed')
+      .gte('created_at', desde(60))
+      .eq('status', 'Pago').is('stock_movement_id', null)
+      .or(`category.is.null,category.not.in.(${CATEGORIAS_FORA_DO_ESTOQUE.map((c) => `"${c}"`).join(',')})`)
+      .order('created_at', { ascending: false }),
+    supabase.from('stock_movements')
+      .select('id,product_id,stock_location_id,movement_type,quantity,unit_cost,notes,created_at')
+      .gte('created_at', desde(70)).eq('status', 'Ativo')
+      .in('movement_type', ['Compra', 'Ajuste (entrada)', 'Ajuste (saída)'])
+      .order('created_at', { ascending: false }),
+    // Uma linha por produto: basta existir UMA festa com vendido.
+    supabase.from('products').select('id,event_products!inner(id)')
+      .gt('event_products.sold_quantity', 0).limit(1, { referencedTable: 'event_products' })
+  ])
+  if (exp.error) throw exp.error
+  if (mov.error) throw mov.error
+  if (ven.error) throw ven.error
+  return {
+    despesas: (exp.data ?? []) as DespesaSemEntrada[],
+    movimentos: (mov.data ?? []) as MovimentoResumido[],
+    jaVendidos: new Set(((ven.data ?? []) as { id: string }[]).map((p) => p.id))
+  }
+}
+
+// Dar entrada: cria a Compra e liga a despesa que já existe, numa transação só
+// no banco. Repetir (toque duplo, outra pessoa, queda de internet) é seguro: a
+// segunda vez devolve "já entrou" e não mexe no saldo.
+export async function receiveExpenseIntoStock(input: {
+  expenseId: string; productId: string; locationId: string; quantity: number; total: number
+}): Promise<void> {
+  if (isDemoMode) {
+    const e = demoState.expenses.find((x) => x.id === input.expenseId)
+    if (!e) throw new Error('Despesa não encontrada.')
+    const m = await createStockMovement({
+      product_id: input.productId, stock_location_id: input.locationId, event_id: null, movement_type: 'Compra',
+      quantity: input.quantity, unit_cost: custoUnitario(input.total, input.quantity),
+      notes: COMPRA_DO_FINANCEIRO_NOTA, created_by: null
+    })
+    e.stock_movement_id = m.id
+    return
+  }
+  const { error } = await supabase.rpc('receive_expense_into_stock', {
+    p_expense: input.expenseId, p_product: input.productId, p_location: input.locationId,
+    p_qty: input.quantity, p_total: input.total
+  })
+  if (error) throw error
+}
+
+// "Não é de estoque" (e o desfazer). Fica na despesa, então vale pra equipe
+// toda. Só grava se a despesa ainda está sem entrada; devolve false quando
+// alguém deu entrada nesse meio tempo.
+export async function setExpenseStockDismissed(id: string, dismissed: boolean): Promise<boolean> {
+  if (isDemoMode) {
+    const e = demoState.expenses.find((x) => x.id === id)
+    if (e) Object.assign(e, { stock_dismissed: dismissed })
+    return !!e
+  }
+  const { data, error } = await supabase.from('expenses').update({ stock_dismissed: dismissed })
+    .eq('id', id).is('stock_movement_id', null).select('id')
+  if (error) throw error
+  return (data ?? []).length > 0
 }
