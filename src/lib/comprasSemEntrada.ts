@@ -28,13 +28,15 @@ export type MovimentoResumido = Pick<StockMovement,
 type ProdutoBase = Pick<Product, 'id' | 'name'>
 
 export interface Palpite {
-  // forte = categoria de compra, um produto só reconhecido e nenhum acerto de
-  // estoque depois. O resto fica em "talvez".
+  // forte = categoria de compra, um produto só reconhecido (e que já foi
+  // vendido em alguma festa) e nenhum acerto de estoque depois. O resto fica
+  // em "talvez".
   grupo: 'forte' | 'talvez'
   motivo: string
   productId: string | null
   quantidade: number | null
-  variosProdutos: boolean
+  // Mais de um produto, ou o produto junto de outra coisa ("gelo e copos").
+  misturada: boolean
 }
 
 // ---------- Texto ----------
@@ -51,6 +53,9 @@ const OPCIONAIS = new Set([...TIPOS, 'garrafa', 'lata', 'cola', 'tradicional'])
 const NAO_E_COMPRA = new Set(['parcela', 'aluguel', 'adesivo', 'taca', 'almoco', 'jantar', 'frete', 'manutencao'])
 // Itens de cardápio: ninguém compra dose, combo ou caipirinha pronta.
 const DE_CARDAPIO = /^(combo|dose|caipi|drink (?!pronto))/
+// Só descreve o item, não é outra coisa: "gelo cubo e escama" é tudo gelo.
+const DESCREVE = new Set(['cubo', 'escama', 'barra', 'triturado', 'saco', 'pacote', 'fardo', 'caixa', 'unid', 'unidade',
+  'garrafa', 'lata', 'ml', 'kg', 'nota', 'falta', 'sem', 'compra', 'pago', 'pagamento', 'pendencia', 'pendente'])
 const CATEGORIA_DE_COMPRA = /compra|insumo|estoque|bebida|material|\bbar\b/
 
 // Mesma palavra, perdoando UMA letra trocada nas palavras maiores ("citros").
@@ -84,6 +89,17 @@ function acharProduto(texto: string[], produto: ProdutoBase): Achado | null {
   }
   if (acertos / nucleo.length < 2 / 3) return null
   return { produto, usadas, acertos, completo: acertos === nucleo.length, palavrasDoProduto: todas }
+}
+
+// Separa a descrição em "e", "com", "+", vírgula: algum pedaço fala de coisa
+// que não é o produto? ("gelo e material de limpeza")
+function temOutraCoisa(descricao: string, palavrasDoProduto: string[]): boolean {
+  const doProduto = palavrasDoProduto.filter((t) => t.length > 2 && !VAZIAS.has(t))
+  return semAcento(descricao).split(/\s(?:e|com|mais)\s|[+,;/&\n]/).some((pedaco) => {
+    const ditas = palavras(pedaco).filter((t) => t.length > 1 && !/^\d/.test(t) && !VAZIAS.has(t) && !DESCREVE.has(t))
+    return ditas.length > 0
+      && !doProduto.some((t) => ditas.join('').includes(t) || ditas.some((p) => mesmaPalavra(p, t)))
+  })
 }
 
 // Quantidade escrita na descrição: "(150und)", "1.200 un", "30 caixas térmicas".
@@ -160,8 +176,10 @@ export function acertoDepois(
 }
 
 // ---------- O palpite ----------
+// jaVendidos: produtos com vendido em alguma festa. Caixa térmica e
+// outros equipamentos estão no cadastro mas nunca são vendidos.
 export function analisarDespesa(
-  d: DespesaSemEntrada, produtos: ProdutoBase[], movs: MovimentoResumido[],
+  d: DespesaSemEntrada, produtos: ProdutoBase[], jaVendidos: Set<string>, movs: MovimentoResumido[],
   centralId: string | null, dataEvento: string | null | undefined
 ): Palpite | null {
   const categoria = d.category?.trim() || 'sem categoria'
@@ -176,21 +194,22 @@ export function analisarDespesa(
 
   if (!melhor) {
     return deCompra
-      ? { grupo: 'talvez', motivo: `Categoria ${categoria}, sem produto reconhecido`, productId: null, quantidade: null, variosProdutos: false }
+      ? { grupo: 'talvez', motivo: `Categoria ${categoria}, sem produto reconhecido`, productId: null, quantidade: null, misturada: false }
       : null
   }
 
-  const variosProdutos =
+  const misturada =
     achados.some((a) => a.completo && [...a.usadas].every((i) => !melhor.usadas.has(i)))
     || texto.some((t) => TIPOS.has(t) && !melhor.palavrasDoProduto.includes(t))
+    || temOutraCoisa(d.description ?? '', melhor.palavrasDoProduto)
   const acertado = !!centralId && !!acertoDepois(movs, melhor.produto.id, centralId, diaDaCompra(d, dataEvento))
   return {
-    grupo: deCompra && melhor.completo && !variosProdutos && !acertado ? 'forte' : 'talvez',
+    grupo: deCompra && melhor.completo && !misturada && !acertado && jaVendidos.has(melhor.produto.id) ? 'forte' : 'talvez',
     motivo: `Fala em ${melhor.produto.name}, categoria ${categoria}`,
     productId: melhor.produto.id,
-    quantidade: variosProdutos ? null
+    quantidade: misturada ? null
       : Number(d.quantity) > 1 ? Number(d.quantity)
       : quantidadeNaDescricao(d.description, melhor.produto.name),
-    variosProdutos
+    misturada
   }
 }

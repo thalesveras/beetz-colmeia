@@ -27,35 +27,43 @@ create or replace function public.receive_expense_into_stock(
 as $function$
 declare
   v_exp record;
-  v_mov_status text;
   v_mov_at timestamptz;
   v_id uuid;
 begin
-  if p_qty is null or p_qty <= 0 then
+  -- NaN passaria no "> 0" (pro Postgres ele é maior que tudo) e estragaria o saldo.
+  if p_qty is null or not (p_qty > 0 and p_qty < 'Infinity') then
     raise exception 'Quantidade deve ser maior que zero.';
   end if;
-  if p_total is null or p_total <= 0 then
+  if p_total is null or not (p_total > 0 and p_total < 'Infinity') then
     raise exception 'Informe o total pago: sem preço o estoque não vale dinheiro.';
   end if;
 
-  select id, status, description, created_at, stock_movement_id into v_exp
+  select id, event_id, status, category, description, total, created_at, stock_movement_id into v_exp
   from expenses where id = p_expense for update;
   if not found then
     raise exception 'Despesa não encontrada, ou seu perfil não pode mexer nela.';
   end if;
-  if v_exp.status in ('Rejeitado', 'Cancelado') then
-    raise exception 'Esta despesa foi rejeitada e não pode entrar no estoque.';
+  if v_exp.status is distinct from 'Pago' then
+    raise exception 'Só despesa paga entra por aqui. Esta está como %.', v_exp.status;
   end if;
 
-  -- Ligada a uma Compra viva = já entrou. Se a Compra foi cancelada, a
-  -- mercadoria saiu do saldo, então pode entrar de novo.
+  -- Ligada = já entrou. Cancelar a entrada solta a despesa (gatilho abaixo).
   if v_exp.stock_movement_id is not null then
-    select status, created_at into v_mov_status, v_mov_at
-    from stock_movements where id = v_exp.stock_movement_id;
-    if v_mov_status is distinct from 'Cancelado' then
-      raise exception 'Esta compra já entrou no estoque em %.',
-        coalesce(to_char(v_mov_at at time zone 'America/Fortaleza', 'DD/MM "às" HH24:MI'), 'outro lançamento');
-    end if;
+    select created_at into v_mov_at from stock_movements where id = v_exp.stock_movement_id;
+    raise exception 'Esta compra já entrou no estoque em %.',
+      coalesce(to_char(v_mov_at at time zone 'America/Fortaleza', 'DD/MM "às" HH24:MI'), 'outro lançamento');
+  end if;
+
+  -- Ligar tira a despesa INTEIRA dos gastos do evento. Se só parte dela é
+  -- mercadoria, o resto sumiria do fechamento.
+  if v_exp.event_id is not null and v_exp.category is distinct from 'Estoque' and p_total < v_exp.total - 0.009 then
+    raise exception 'Divida a despesa no Financeiro antes: uma linha só com a mercadoria.';
+  end if;
+
+  -- No estoque da festa o vendido já baixou sem esta mercadoria: a entrada
+  -- viraria uma sobra que não existe.
+  if exists (select 1 from stock_locations where id = p_location and event_id is not null) then
+    raise exception 'Dê entrada na central, não no estoque da festa.';
   end if;
 
   -- O começo da nota é lido pelo app (COMPRA_DO_FINANCEIRO_NOTA): é como ele
@@ -75,3 +83,34 @@ end $function$;
 
 revoke all on function public.receive_expense_into_stock(uuid, uuid, uuid, numeric, numeric) from public, anon;
 grant execute on function public.receive_expense_into_stock(uuid, uuid, uuid, numeric, numeric) to authenticated, service_role;
+
+-- 3) Cancelar uma entrada feita por aqui solta a despesa na mesma operação: ela
+--    volta a ser gasto do evento e volta pra lista. Reativar é recusado, porque
+--    a despesa já pode ter entrado de novo e o estoque contaria duas vezes.
+--    No banco porque a Compra é cancelada por mais de uma tela. Com security
+--    definer porque quem cancela no estoque pode não enxergar a despesa, e aí
+--    ela ficaria ligada sem ninguém saber. Só mexe na ligação, nada mais.
+create or replace function public.release_expense_on_cancel()
+ returns trigger
+ language plpgsql
+ security definer
+ set search_path to 'public'
+as $function$
+begin
+  if new.status = 'Cancelado' then
+    update expenses set stock_movement_id = null where stock_movement_id = new.id;
+  elsif old.status = 'Cancelado' then
+    raise exception 'Esta entrada não pode ser reativada: a despesa voltou pra lista "Compras que não entraram no estoque", em Estoque > Histórico. Dê entrada de novo por lá.';
+  end if;
+  return new;
+end $function$;
+
+revoke all on function public.release_expense_on_cancel() from public, anon, authenticated;
+
+drop trigger if exists trg_release_expense_on_cancel on public.stock_movements;
+create trigger trg_release_expense_on_cancel
+  after update of status on public.stock_movements
+  for each row
+  when (old.status is distinct from new.status and old.movement_type = 'Compra'
+        and old.notes like 'Compra já paga no Financeiro%')
+  execute function public.release_expense_on_cancel();

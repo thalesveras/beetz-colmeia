@@ -19,6 +19,7 @@ import ReservationsSection from '../components/stock/ReservationsSection'
 import InventoryCount from '../components/stock/InventoryCount'
 import ProductCatalog from '../components/stock/ProductCatalog'
 import PurchasesToReceive from '../components/stock/PurchasesToReceive'
+import { COMPRA_DO_FINANCEIRO_NOTA } from '../lib/comprasSemEntrada'
 import { useAuth } from '../contexts/AuthContext'
 import { canEditOwnStock, canEditStock, canManageStockCatalog, canManageUsers, canViewStockTab } from '../lib/permissions'
 
@@ -541,7 +542,9 @@ function StockContent() {
       const cost = editCost.trim() ? Number(editCost.replace(',', '.')) || null : null
       const sync = await updateCompraMovement(m.id, { quantity: editQuantity, unit_cost: cost })
       if (sync === 'locked') {
-        alert('A despesa vinculada a esta compra já saiu de Pendente — ajuste o valor no Financeiro manualmente.')
+        alert(m.notes?.startsWith(COMPRA_DO_FINANCEIRO_NOTA)
+          ? 'Estoque corrigido. A despesa no Financeiro não mudou, porque ela é o que foi pago de verdade. Se o valor de lá estiver errado, ajuste lá.'
+          : 'A despesa vinculada a esta compra já saiu de Pendente — ajuste o valor no Financeiro manualmente.')
       }
     } else {
       await updateStockMovement(m.id, { quantity: editQuantity })
@@ -551,7 +554,12 @@ function StockContent() {
   }
 
   async function toggleStatus(m: StockMovement) {
-    await updateStockMovement(m.id, { status: m.status === 'Cancelado' ? 'Ativo' : 'Cancelado' })
+    try {
+      await updateStockMovement(m.id, { status: m.status === 'Cancelado' ? 'Ativo' : 'Cancelado' })
+    } catch (err) {
+      // O banco explica o porquê (ex.: entrada que veio da lista de compras).
+      alert((err as { message?: string } | null)?.message || 'Não foi possível mudar esta movimentação.')
+    }
     load()
   }
 

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronUp, ShoppingCart } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
-import { canAddStockMovement, canViewExpensesTab } from '../../lib/permissions'
-import { listEventProducts, listPurchasesToReceive, receiveExpenseIntoStock, setExpenseStockDismissed } from '../../lib/dataService'
+import { canAddStockMovement, canViewExpensesTab, canViewFinancialSummary } from '../../lib/permissions'
+import { getEventFinancialSummary, listEventProducts, listPurchasesToReceive, receiveExpenseIntoStock, setExpenseStockDismissed } from '../../lib/dataService'
 import {
   acertoDepois, analisarDespesa, compraParecida, custoUnitario, diaDaCompra, diaMes, lerNumero,
   type DespesaSemEntrada, type MovimentoResumido, type Palpite
@@ -41,6 +41,7 @@ function Lista({ products, locations, events, balances, onReceived }: Props) {
   const [mostrar, setMostrar] = useState<'talvez' | 'fora' | null>(null)
   const [despesas, setDespesas] = useState<DespesaSemEntrada[]>([])
   const [movimentos, setMovimentos] = useState<MovimentoResumido[]>([])
+  const [jaVendidos, setJaVendidos] = useState<Set<string>>(new Set())
   const [erroCarga, setErroCarga] = useState(false)
   const [editando, setEditando] = useState<string | null>(null)
   const [ocupado, setOcupado] = useState<string | null>(null)
@@ -49,10 +50,11 @@ function Lista({ products, locations, events, balances, onReceived }: Props) {
   async function carregar() {
     try {
       const r = await listPurchasesToReceive()
-      setDespesas(r.despesas); setMovimentos(r.movimentos); setErroCarga(false)
+      setDespesas(r.despesas); setMovimentos(r.movimentos); setJaVendidos(r.jaVendidos); setErroCarga(false)
     } catch { setErroCarga(true) }
   }
-  useEffect(() => { carregar() }, [])
+  // Junto com os saldos: cancelar uma entrada no Histórico traz a despesa de volta.
+  useEffect(() => { if (products.length > 0) carregar() }, [products, balances])
 
   // A lista é comprida no celular: sem rolar, a resposta ficaria fora da tela.
   const avisoRef = useRef<HTMLParagraphElement | null>(null)
@@ -65,19 +67,19 @@ function Lista({ products, locations, events, balances, onReceived }: Props) {
     const r = { fortes: [] as Linha[], talvez: [] as Linha[], fora: [] as Linha[] }
     for (const d of despesas) {
       const evento = d.event_id ? porId.get(d.event_id) ?? null : null
-      const palpite = analisarDespesa(d, products, movimentos, central?.id ?? null, evento?.event_date)
+      const palpite = analisarDespesa(d, products, jaVendidos, movimentos, central?.id ?? null, evento?.event_date)
       if (!palpite) continue
       ;(d.stock_dismissed ? r.fora : palpite.grupo === 'forte' ? r.fortes : r.talvez).push({ d, palpite, evento })
     }
     // Produto reconhecido primeiro (a ordem por data já vem do banco).
     r.talvez.sort((a, b) => Number(!!b.palpite.productId) - Number(!!a.palpite.productId))
     return r
-  }, [despesas, movimentos, products, events, central?.id])
+  }, [despesas, movimentos, jaVendidos, products, events, central?.id])
 
   async function tirarDaLista(d: DespesaSemEntrada, tirar: boolean) {
     setOcupado(d.id); setAviso(null)
     try {
-      const ok = await setExpenseStockDismissed(d, tirar)
+      const ok = await setExpenseStockDismissed(d.id, tirar)
       if (!ok) setAviso({ ok: false, texto: 'Essa despesa mudou agora há pouco. Atualizei a lista.' })
       else if (tirar) setAviso({ ok: true, texto: 'Saiu da lista pra equipe toda. Dá pra voltar em "Tiradas da lista", no fim. O financeiro não mudou.' })
       setEditando(null)
@@ -116,10 +118,9 @@ function Lista({ products, locations, events, balances, onReceived }: Props) {
         </p>
         <p className="text-xs text-beetz-dark/55 break-words">{palpite.motivo}</p>
         <div className="flex flex-wrap gap-1.5 mt-1.5 empty:hidden">
-          {d.stock_movement_id && <Etiqueta>A entrada foi cancelada</Etiqueta>}
           {repetida && <Etiqueta>Pode já ter entrado em {diaMes(repetida.created_at)}</Etiqueta>}
           {acerto && <Etiqueta>Estoque acertado depois, em {diaMes(acerto.created_at)}</Etiqueta>}
-          {palpite.variosProdutos && <Etiqueta>Mais de um produto</Etiqueta>}
+          {palpite.misturada && <Etiqueta>Mais de uma coisa junto</Etiqueta>}
         </div>
         {d.stock_dismissed ? (
           <button type="button" disabled={!!ocupado} onClick={() => tirarDaLista(d, false)}
@@ -131,6 +132,7 @@ function Lista({ products, locations, events, balances, onReceived }: Props) {
             d={d} palpite={palpite} evento={evento} central={central}
             products={products} locations={locations} balances={balances} movimentos={movimentos}
             onCancelar={() => setEditando(null)}
+            onNaoEDeEstoque={() => tirarDaLista(d, true)}
             onRecusou={(texto) => { setAviso({ ok: false, texto }); carregar() }}
             onPronto={async (texto) => {
               setEditando(null); setAviso({ ok: true, texto })
@@ -212,33 +214,46 @@ interface EntradaProps {
   balances: StockBalance[]
   movimentos: MovimentoResumido[]
   onCancelar: () => void
+  onNaoEDeEstoque: () => void
   onRecusou: (texto: string) => void
   onPronto: (texto: string) => void
 }
 
-function Entrada({ d, palpite, evento, central, products, locations, balances, movimentos, onCancelar, onRecusou, onPronto }: EntradaProps) {
+function Entrada({ d, palpite, evento, central, products, locations, balances, movimentos, onCancelar, onNaoEDeEstoque, onRecusou, onPronto }: EntradaProps) {
+  const { accessRole } = useAuth()
   const totalDespesa = Number(d.total)
   const taxa = Number(d.dex_fee)
   const [productId, setProductId] = useState(palpite.productId ?? '')
   const [locationId, setLocationId] = useState(central?.id ?? '')
   const [quantidade, setQuantidade] = useState(palpite.quantidade ? String(palpite.quantidade) : '')
-  // Despesa com vários produtos: o total é de todos, então a pessoa diz a
-  // parte deste. Nos outros casos já vem o que foi pago.
-  const [total, setTotal] = useState(palpite.variosProdutos ? '' : totalDespesa.toFixed(2).replace('.', ','))
+  // Despesa misturada: o total é de tudo, então a pessoa diz a parte deste
+  // produto. Nos outros casos já vem o que foi pago.
+  const [total, setTotal] = useState(palpite.misturada ? '' : totalDespesa.toFixed(2).replace('.', ','))
   const [salvando, setSalvando] = useState(false)
   const [ciente, setCiente] = useState(false)
   const [erro, setErro] = useState<string | null>(null)
   const [doEvento, setDoEvento] = useState<EventProduct[] | null>(null)
+  const [resultado, setResultado] = useState<number | null>(null)
+
+  // Ligar a despesa a uma Compra tira ela INTEIRA dos gastos do evento (ver
+  // getEventFinancialSummary). Categoria Estoque já fica fora deles.
+  const mudaFechamento = !!d.event_id && d.category !== 'Estoque'
+  const veResultado = mudaFechamento && canViewFinancialSummary(accessRole)
 
   useEffect(() => {
-    if (d.event_id) listEventProducts(d.event_id).then(setDoEvento).catch(() => { /* o aviso sai sem o vendido */ })
-  }, [d.event_id])
+    if (d.event_id) listEventProducts(d.event_id).then(setDoEvento).catch(() => { /* fica como vendido não informado */ })
+    if (d.event_id && veResultado) {
+      getEventFinancialSummary(d.event_id).then((r) => setResultado(r.lucroOuPerda)).catch(() => { /* o aviso sai só com a diferença */ })
+    }
+  }, [d.event_id, veResultado])
   // Mudou qualquer campo, o "mesmo assim" precisa ser dito de novo.
-  useEffect(() => { setCiente(false) }, [productId, locationId, quantidade, total])
+  useEffect(() => { setCiente(false) }, [productId, locationId, quantidade, total, doEvento])
 
   const produto = products.find((p) => p.id === productId)
   const local = locations.find((l) => l.id === locationId)
-  const opcoesDeLocal = locations.filter((l) => !l.event_id || l.event_id === d.event_id)
+  // Só central e almoxarifado: no estoque da festa, o vendido já baixou sem esta
+  // mercadoria, e a entrada viraria sobra que não existe.
+  const opcoesDeLocal = locations.filter((l) => !l.event_id)
   const qtd = lerNumero(quantidade)
   const valor = lerNumero(total)
   const custo = custoUnitario(valor, qtd)
@@ -248,12 +263,16 @@ function Entrada({ d, palpite, evento, central, products, locations, balances, m
   const acerto = productId ? acertoDepois(movimentos, productId, locationId, diaDaCompra(d, evento?.event_date)) : null
   const normal = Number(produto?.reference_cost ?? 0)
   const custoEstranho = !!custo && normal > 0 && (custo > normal * 2.5 || custo < normal / 2.5)
-  const temAlerta = !!repetida || !!acerto || custoEstranho
-  const pronto = !!productId && !!locationId && !!custo
 
-  const vendido = doEvento?.filter((p) => p.product_id === productId)
-  const qtdVendida = vendido?.reduce((s, p) => s + Number(p.sold_quantity ?? 0), 0) ?? 0
-  const custoVendido = vendido?.reduce((s, p) => s + Number(p.sold_quantity ?? 0) * Number(p.unit_price), 0) ?? 0
+  const qtdVendida = (doEvento ?? []).filter((p) => p.product_id === productId)
+    .reduce((s, p) => s + Number(p.sold_quantity ?? 0), 0)
+  const soParte = mudaFechamento && valor > 0 && valor < totalDespesa - 0.009
+  // Gelo e outros itens são gastos na festa sem serem vendidos: dar entrada
+  // neles subiria o resultado e criaria estoque que não existe.
+  const podeTerSidoUsado = mudaFechamento && !soParte && !!custo && qtdVendida < qtd
+  const misturada = mudaFechamento && palpite.misturada
+  const temAlerta = !!repetida || !!acerto || custoEstranho || podeTerSidoUsado || misturada
+  const pronto = !!productId && !!locationId && !!custo && !soParte
 
   async function confirmar() {
     if (!pronto || salvando) return
@@ -277,9 +296,14 @@ function Entrada({ d, palpite, evento, central, products, locations, balances, m
 
   return (
     <div className="mt-3 bg-beetz-gray rounded-xl p-3 space-y-3">
-      {palpite.variosProdutos && (
+      {misturada ? (
         <Alerta>
-          Esta despesa parece ter mais de um produto. Aqui entra um só: escreva a quantidade e o valor dele.
+          Esta despesa parece juntar mais de uma coisa. Divida a despesa no Financeiro antes: uma linha só com a
+          mercadoria. Se for mais de um produto, uma linha pra cada.
+        </Alerta>
+      ) : palpite.misturada && (
+        <Alerta>
+          Esta despesa parece ter mais de uma coisa. Aqui entra um produto só: escreva a quantidade e o valor dele.
           Os outros vão em Nova movimentação, com "gerar despesa" desmarcado.
         </Alerta>
       )}
@@ -294,7 +318,7 @@ function Entrada({ d, palpite, evento, central, products, locations, balances, m
         Entra em qual estoque
         <select className={`${inputClass} mt-1 font-normal`} value={locationId} onChange={(e) => setLocationId(e.target.value)}>
           {!central && <option value="">Selecionar...</option>}
-          {opcoesDeLocal.map((l) => <option key={l.id} value={l.id}>{l.name}{l.event_id ? ' (estoque do evento)' : ''}</option>)}
+          {opcoesDeLocal.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
         </select>
       </label>
       <div className="grid grid-cols-2 gap-2">
@@ -311,9 +335,16 @@ function Entrada({ d, palpite, evento, central, products, locations, balances, m
       </div>
       <p className="text-xs text-beetz-dark/60">
         Conte em unidades, não em fardos ou caixas.{taxa > 0 && ` A despesa inclui ${brl(taxa)} de taxa.`}
-        {valor > 0 && Math.abs(valor - totalDespesa) >= 0.01 && ` No Financeiro ela continua com ${brl(totalDespesa)}.`}
+        {valor > 0 && !soParte && Math.abs(valor - totalDespesa) >= 0.01 && ` No Financeiro ela continua com ${brl(totalDespesa)}.`}
       </p>
-      {produto && custo && (
+      {soParte && (
+        <Alerta>
+          O valor está menor que a despesa, e dar entrada tira ela inteira ({brl(totalDespesa)}) dos gastos da festa. Tem
+          outra coisa junto? Divida a despesa no Financeiro antes: uma linha só com a mercadoria. É tudo mercadoria? Deixe
+          o total cheio{taxa > 0 ? ', com a taxa' : ''}.
+        </Alerta>
+      )}
+      {produto && custo && !soParte && (
         <p className="text-sm font-semibold">
           {custo.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 4 })} por un.
           {' '}Saldo em {local?.name}: {num(saldo)} → {num(saldo + qtd)}
@@ -335,17 +366,32 @@ function Entrada({ d, palpite, evento, central, products, locations, balances, m
       {custoEstranho && (
         <Alerta>O custo normal é {brl(normal)} por un. Confira se a quantidade está em unidades.</Alerta>
       )}
-      {/* Já fora dos gastos (categoria Estoque ou entrada cancelada)? Aí não muda nada. */}
-      {evento && !d.stock_movement_id && d.category !== 'Estoque' && (
+      {podeTerSidoUsado && (
+        <Alerta>
+          {!doEvento ? 'O vendido desta festa ainda não carregou.'
+            : qtdVendida > 0 ? `Só ${num(qtdVendida)} un aparecem como vendidas nesta festa.`
+            : 'Esta festa não tem venda informada deste produto.'}
+          {' '}Se foi usado na festa e não sobrou, toque em "Não é de estoque": a despesa continua como gasto da festa.
+        </Alerta>
+      )}
+      {mudaFechamento && !soParte && (
         <p className="text-xs text-beetz-dark/70 bg-white rounded-lg px-3 py-2">
-          Muda o fechamento de {eventLabel(evento)}: esta despesa ({brl(totalDespesa)}) deixa de ser gasto do evento e vira
-          estoque, então o lucro dele sobe nesse valor. O custo fica só pelo vendido na aba Produtos
-          {vendido ? `, hoje ${num(qtdVendida)} un (${brl(custoVendido)})` : ''}.
+          Dando entrada, o resultado desta festa sobe {brl(totalDespesa)}
+          {resultado !== null && (
+            <>: de <span className="whitespace-nowrap">{brl(resultado)}</span> para <span className="whitespace-nowrap">{brl(resultado + totalDespesa)}</span></>
+          )}. A despesa deixa de ser gasto
+          dela e vira estoque. O custo fica só pelo vendido na aba Produtos.
         </p>
       )}
       {erro && <p role="alert" className="text-sm bg-red-50 text-red-700 rounded-lg px-3 py-2">{erro}</p>}
 
       <div className="grid grid-cols-2 gap-2 sm:flex">
+        {podeTerSidoUsado && (
+          <button type="button" disabled={salvando} onClick={onNaoEDeEstoque}
+            className="col-span-2 min-h-[44px] text-sm font-semibold px-4 rounded-xl border border-beetz-dark/15 bg-white disabled:opacity-50">
+            Não é de estoque
+          </button>
+        )}
         <button type="button" disabled={!pronto || salvando} onClick={confirmar}
           className="min-h-[44px] honey-gradient text-beetz-dark font-bold text-sm px-4 rounded-xl disabled:opacity-50">
           {salvando ? 'Salvando...' : ciente ? 'Sim, mesmo assim' : 'Confirmar entrada'}

@@ -4692,46 +4692,52 @@ export async function markAllNotificationsRead(profileId: string): Promise<void>
 }
 
 // ---------- Compras que não entraram no estoque ----------
-// Despesas dos últimos 60 dias que podem ser compra de estoque e não têm
+// Despesas pagas nos últimos 60 dias que podem ser compra de estoque e não têm
 // Compra ligada, mais as Compras e os Ajustes do período (pra avisar de
-// entrada repetida). Gente, transporte e comida da equipe já ficam no banco:
-// são mais de mil linhas e nunca são estoque.
+// entrada repetida) e os produtos que já foram vendidos em alguma festa.
+// Entrada feita por aqui e cancelada solta a despesa no banco, e ela volta pra
+// lista. Gente, transporte e comida da equipe já ficam no banco: são mais de
+// mil linhas e nunca são estoque.
 const CATEGORIAS_FORA_DO_ESTOQUE = ['Equipe', 'Comissão (serviço)', 'Transporte', 'Saque', 'Alimentação', 'Sincronização Pendente']
 
-export async function listPurchasesToReceive(): Promise<{ despesas: DespesaSemEntrada[]; movimentos: MovimentoResumido[] }> {
+export async function listPurchasesToReceive(): Promise<{
+  despesas: DespesaSemEntrada[]; movimentos: MovimentoResumido[]; jaVendidos: Set<string>
+}> {
   const desde = (dias: number) => new Date(Date.now() - dias * 86400000).toISOString()
   if (isDemoMode) {
     const viva = (id: string | null | undefined) => demoState.stockMovements.some((m) => m.id === id && m.status !== 'Cancelado')
     return {
       despesas: demoState.expenses
         .filter((e) => e.created_at >= desde(60) && !viva(e.stock_movement_id)
-          && e.status !== 'Rejeitado' && e.status !== 'Cancelado' && !CATEGORIAS_FORA_DO_ESTOQUE.includes(e.category ?? ''))
-        .map((e) => ({ stock_dismissed: false, ...e, stock_movement_id: e.stock_movement_id ?? null })),
-      movimentos: demoState.stockMovements.filter((m) => m.status !== 'Cancelado')
+          && e.status === 'Pago' && !CATEGORIAS_FORA_DO_ESTOQUE.includes(e.category ?? ''))
+        .map((e) => ({ stock_dismissed: false, ...e, stock_movement_id: null })),
+      movimentos: demoState.stockMovements.filter((m) => m.status !== 'Cancelado'),
+      jaVendidos: new Set(demoState.eventProducts.filter((p) => (p.sold_quantity ?? 0) > 0).map((p) => p.product_id))
     }
   }
-  const [exp, mov] = await Promise.all([
+  const [exp, mov, ven] = await Promise.all([
     supabase.from('expenses')
-      .select('id,event_id,status,category,description,quantity,unit_value,dex_fee,total,created_at,stock_movement_id,stock_dismissed,stock_movements(status,notes)')
+      .select('id,event_id,status,category,description,quantity,unit_value,dex_fee,total,created_at,stock_movement_id,stock_dismissed')
       .gte('created_at', desde(60))
-      .not('status', 'in', '(Rejeitado,Cancelado)')
+      .eq('status', 'Pago').is('stock_movement_id', null)
       .or(`category.is.null,category.not.in.(${CATEGORIAS_FORA_DO_ESTOQUE.map((c) => `"${c}"`).join(',')})`)
       .order('created_at', { ascending: false }),
     supabase.from('stock_movements')
       .select('id,product_id,stock_location_id,movement_type,quantity,unit_cost,notes,created_at')
       .gte('created_at', desde(70)).eq('status', 'Ativo')
       .in('movement_type', ['Compra', 'Ajuste (entrada)', 'Ajuste (saída)'])
-      .order('created_at', { ascending: false })
+      .order('created_at', { ascending: false }),
+    // Uma linha por produto: basta existir UMA festa com vendido.
+    supabase.from('products').select('id,event_products!inner(id)')
+      .gt('event_products.sold_quantity', 0).limit(1, { referencedTable: 'event_products' })
   ])
   if (exp.error) throw exp.error
   if (mov.error) throw mov.error
-  type Linha = DespesaSemEntrada & { stock_movements: { status: string; notes: string | null } | null }
+  if (ven.error) throw ven.error
   return {
-    // Entrada feita por aqui e depois cancelada volta pra lista. Despesa que
-    // nasceu de uma Compra cancelada, não: ela é o par daquele lançamento.
-    despesas: ((exp.data ?? []) as unknown as Linha[]).filter((e) => !e.stock_movement_id
-      || (e.stock_movements?.status === 'Cancelado' && !!e.stock_movements.notes?.startsWith(COMPRA_DO_FINANCEIRO_NOTA))),
-    movimentos: (mov.data ?? []) as MovimentoResumido[]
+    despesas: (exp.data ?? []) as DespesaSemEntrada[],
+    movimentos: (mov.data ?? []) as MovimentoResumido[],
+    jaVendidos: new Set(((ven.data ?? []) as { id: string }[]).map((p) => p.id))
   }
 }
 
@@ -4760,21 +4766,16 @@ export async function receiveExpenseIntoStock(input: {
 }
 
 // "Não é de estoque" (e o desfazer). Fica na despesa, então vale pra equipe
-// toda. Só grava se a ligação com o estoque ainda é a que a tela mostrou;
-// devolve false quando alguém deu entrada nesse meio tempo.
-export async function setExpenseStockDismissed(
-  d: Pick<DespesaSemEntrada, 'id' | 'stock_movement_id'>, dismissed: boolean
-): Promise<boolean> {
+// toda. Só grava se a despesa ainda está sem entrada; devolve false quando
+// alguém deu entrada nesse meio tempo.
+export async function setExpenseStockDismissed(id: string, dismissed: boolean): Promise<boolean> {
   if (isDemoMode) {
-    const e = demoState.expenses.find((x) => x.id === d.id)
-    if (e) Object.assign(e, { stock_dismissed: dismissed, stock_movement_id: null })
+    const e = demoState.expenses.find((x) => x.id === id)
+    if (e) Object.assign(e, { stock_dismissed: dismissed })
     return !!e
   }
-  // A ligação que sobrou de uma entrada cancelada sai junto: sem isso o
-  // fechamento do evento continuaria tratando a despesa como estoque.
-  const q = supabase.from('expenses').update({ stock_dismissed: dismissed, stock_movement_id: null }).eq('id', d.id)
-  const { data, error } = await (d.stock_movement_id
-    ? q.eq('stock_movement_id', d.stock_movement_id) : q.is('stock_movement_id', null)).select('id')
+  const { data, error } = await supabase.from('expenses').update({ stock_dismissed: dismissed })
+    .eq('id', id).is('stock_movement_id', null).select('id')
   if (error) throw error
   return (data ?? []).length > 0
 }
