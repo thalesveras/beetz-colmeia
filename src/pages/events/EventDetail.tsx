@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, useSearchParams, Link } from 'react-router-dom'
 import {
   addEventMember, countPendingExpenses, getEventById, listEventMembers,
   listEventStaffingApplications, listEventStaffingRequirements, listProfilesLite,
@@ -29,7 +29,8 @@ import {
 // evento por caminhos paralelos, com duas filas de aprovação, e confirmar numa
 // criava membro na outra. Agora Equipe é o único lugar: vagas, candidatos e
 // time confirmado juntos.
-type TabKey = 'resumo' | 'equipe' | 'despesas' | 'recebimentos' | 'estoque' | 'produtos' | 'consumo' | 'repasses' | 'fechamentos'
+const TAB_KEYS = ['resumo', 'equipe', 'despesas', 'recebimentos', 'estoque', 'produtos', 'consumo', 'repasses', 'fechamentos'] as const
+type TabKey = typeof TAB_KEYS[number]
 
 export default function EventDetail() {
   const { id } = useParams()
@@ -60,7 +61,9 @@ export default function EventDetail() {
   const [roleInput, setRoleInput] = useState('')
   const [requestRole, setRequestRole] = useState('')
   const [requesting, setRequesting] = useState(false)
-  const [activeTab, setActiveTab] = useState<TabKey>('resumo')
+  // /eventos/{id}?aba=produtos abre direto na aba (atalho que vem do Estoque).
+  const [searchParams] = useSearchParams()
+  const [activeTab, setActiveTab] = useState<TabKey>(() => TAB_KEYS.find((k) => k === searchParams.get('aba')) ?? 'resumo')
   const [pendingStaffing, setPendingStaffing] = useState(0)
   const [pendingExpenses, setPendingExpenses] = useState(0)
   // Se o evento tem vagas, o caminho é se candidatar a uma delas; o campo de

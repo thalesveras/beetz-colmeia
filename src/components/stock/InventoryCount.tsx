@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ClipboardList, X } from 'lucide-react'
 import { createStockMovement } from '../../lib/dataService'
+import { dayInFortaleza, daysBetween, INVENTORY_NOTE_PREFIX, type PendingParty } from '../../lib/partyClosing'
+import { eventLabel } from '../../lib/eventLabel'
 import type { Product, StockBalance, StockLocation } from '../../lib/types'
 
 interface Props {
@@ -9,6 +11,12 @@ interface Props {
   balances: StockBalance[]
   userId: string | null
   onDone: () => void
+  initialLocationId?: string
+  // Festas passadas com saldo no próprio estoque: contar a central antes da
+  // virada delas faz a sobra entrar duas vezes.
+  pendingParties: PendingParty[]
+  onGoToParties: () => void
+  lastCentralCountAt: string | null | undefined // null = nunca · undefined = não deu pra saber
 }
 
 const inputClass = 'border border-beetz-dark/15 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-beetz-yellow'
@@ -18,8 +26,10 @@ const inputClass = 'border border-beetz-dark/15 rounded-xl px-3 py-2 text-sm foc
 // viram movimentações normais ('Ajuste entrada/saída') com a nota
 // "Inventário físico DD/MM". O histórico de contagens É o histórico de
 // movimentações filtrado por essa nota — um lugar só pra auditar, não dois.
-export default function InventoryCount({ products, locations, balances, userId, onDone }: Props) {
-  const [locationId, setLocationId] = useState('')
+export default function InventoryCount({ products, locations, balances, userId, onDone, initialLocationId = '', pendingParties, onGoToParties, lastCentralCountAt }: Props) {
+  const [locationId, setLocationId] = useState(initialLocationId)
+  useEffect(() => { if (initialLocationId) setLocationId(initialLocationId) }, [initialLocationId])
+  const [countAnyway, setCountAnyway] = useState(false)
   const [counts, setCounts] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -27,6 +37,17 @@ export default function InventoryCount({ products, locations, balances, userId, 
 
   const systemOf = (productId: string) =>
     balances.find((b) => b.product_id === productId && b.stock_location_id === locationId)?.balance ?? 0
+
+  const location = locations.find((l) => l.id === locationId)
+  const leftovers = location?.is_central ? pendingParties.filter((p) => p.units > 0) : []
+  const blockedByParties = leftovers.length > 0 && !countAnyway
+  // No estoque de uma festa interessa o que mexeu nela, não o catálogo todo:
+  // quem tem saldo vem primeiro.
+  const rows = location?.event_id
+    ? [...products].sort((a, b) => Number(systemOf(b.id) !== 0) - Number(systemOf(a.id) !== 0))
+    : products
+  const lastDay = lastCentralCountAt ? dayInFortaleza(lastCentralCountAt) : null
+  const lastDaysAgo = lastDay ? daysBetween(lastDay, dayInFortaleza()) : 0
 
   // Só produtos efetivamente contados entram; campo vazio = "não conferi esse",
   // que é diferente de "contei zero" — confundir os dois geraria ajuste
@@ -51,7 +72,7 @@ export default function InventoryCount({ products, locations, balances, userId, 
   async function handleConfirm() {
     if (!locationId || divergent.length === 0) return
     setSaving(true); setError(null)
-    const tag = `Inventário físico ${new Date().toLocaleDateString('pt-BR')}`
+    const tag = `${INVENTORY_NOTE_PREFIX} ${new Date().toLocaleDateString('pt-BR')}`
     try {
       // Sequencial, não Promise.all: se um ajuste falhar no meio, os já
       // gravados são válidos e a mensagem diz onde parou — melhor que uma
@@ -80,20 +101,54 @@ export default function InventoryCount({ products, locations, balances, userId, 
       <p className="text-sm text-beetz-dark/50 mb-4">
         Conte o que está na prateleira e digite aqui. Divergência vira ajuste automático — campo vazio significa "não conferi", não "zero".
       </p>
+      {lastCentralCountAt !== undefined && (
+        <p className="text-sm bg-beetz-gray rounded-xl px-3 py-2 mb-4">
+          Último ajuste de contagem da central:{' '}
+          <b>{lastDay
+            ? `${lastDay.slice(8, 10)}/${lastDay.slice(5, 7)} (${lastDaysAgo === 0 ? 'hoje' : lastDaysAgo === 1 ? 'ontem' : `há ${lastDaysAgo} dias`})`
+            : 'nenhum por esta tela'}</b>
+          <span className="block text-xs text-beetz-dark/50 mt-0.5">Contagem que bate com o sistema não gera ajuste e não aparece aqui.</span>
+        </p>
+      )}
 
       {error && <p className="text-sm text-red-600 bg-red-50 border border-red-100 rounded-xl px-3 py-2 mb-3">{error}</p>}
       {done && <p className="text-sm text-green-700 bg-green-50 border border-green-100 rounded-xl px-3 py-2 mb-3">{done}</p>}
 
-      <select className={`${inputClass} mb-4`} value={locationId}
-        onChange={(e) => { setLocationId(e.target.value); setCounts({}); setDone(null) }}>
+      <select className={`${inputClass} mb-4 w-full sm:w-auto max-w-full`} value={locationId}
+        onChange={(e) => { setLocationId(e.target.value); setCounts({}); setDone(null); setCountAnyway(false) }}>
         <option value="">Conferir qual estoque...</option>
         {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
       </select>
 
-      {locationId && (
+      {leftovers.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl p-4 mb-4 text-sm">
+          <p className="font-bold">Antes de contar: {leftovers.length === 1 ? 'uma festa ainda não foi fechada' : `${leftovers.length} festas ainda não foram fechadas`}</p>
+          <ul className="mt-2 space-y-1">
+            {leftovers.map((p) => (
+              <li key={p.eventId} className="flex justify-between gap-3">
+                <span className="min-w-0 break-words">{eventLabel(p.event)}</span>
+                <span className="font-semibold shrink-0">{p.units.toLocaleString('pt-BR')} un</span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2">
+            Se essa sobra já voltou pra prateleira, você vai contar ela agora, e depois a virada vai somar essa sobra em cima da sua contagem.
+            O certo é fazer a virada primeiro e contar depois.
+          </p>
+          <button type="button" onClick={onGoToParties} className="mt-3 min-h-[44px] w-full sm:w-auto honey-gradient text-beetz-dark font-bold px-4 py-2.5 rounded-xl">
+            Fechar as festas primeiro
+          </button>
+          <label className="flex items-center gap-3 mt-2 min-h-[44px] cursor-pointer">
+            <input type="checkbox" className="w-5 h-5 shrink-0 accent-beetz-dark" checked={countAnyway} onChange={(e) => setCountAnyway(e.target.checked)} />
+            <span>Quero contar mesmo assim. Não vou contar o que voltou dessas festas.</span>
+          </label>
+        </div>
+      )}
+
+      {locationId && !blockedByParties && (
         <>
           <div className="space-y-2 mb-4">
-            {products.map((p) => {
+            {rows.map((p) => {
               const system = systemOf(p.id)
               const d = diffs.find((x) => x.product.id === p.id)
               return (
