@@ -13,13 +13,13 @@ import {
 } from '../lib/dataService'
 import type { EventItem, Product, ProductAvgCost, Profile, StockAvailable, StockBalance, StockLocation, StockMovement, TransferRequest, TransferRequestStatus } from '../lib/types'
 import StockMovementForm from '../components/stock/StockMovementForm'
+import PurchasesToReceive from '../components/stock/PurchasesToReceive'
+import { COMPRA_DO_FINANCEIRO_NOTA } from '../lib/comprasSemEntrada'
 import BulkStockEntry from '../components/stock/BulkStockEntry'
 import ProductTimeline from '../components/stock/ProductTimeline'
 import ReservationsSection from '../components/stock/ReservationsSection'
 import InventoryCount from '../components/stock/InventoryCount'
 import ProductCatalog from '../components/stock/ProductCatalog'
-import PurchasesToReceive from '../components/stock/PurchasesToReceive'
-import { COMPRA_DO_FINANCEIRO_NOTA } from '../lib/comprasSemEntrada'
 import { useAuth } from '../contexts/AuthContext'
 import { canEditOwnStock, canEditStock, canManageStockCatalog, canManageUsers, canViewStockTab } from '../lib/permissions'
 
@@ -627,14 +627,14 @@ function StockContent() {
       </div>
       <p className="text-sm text-beetz-dark/55 -mt-4">{STOCK_TABS.find((t) => t.key === tab)?.hint}</p>
 
+      {tab === 'movimentacoes' && <PurchasesToReceive products={products} locations={locations} events={events} balances={balances} onReceived={load} />}
+
       {timelineProduct && (
         <ProductTimeline
           product={timelineProduct} movements={movements} locations={locations}
           events={events} profiles={profiles} onClose={() => setTimelineProduct(null)}
         />
       )}
-
-      {tab === 'movimentacoes' && <PurchasesToReceive products={products} locations={locations} events={events} balances={balances} onReceived={load} />}
 
       {loading ? (
         <p className="text-beetz-dark/50">Carregando...</p>
