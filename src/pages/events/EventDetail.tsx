@@ -29,8 +29,7 @@ import {
 // evento por caminhos paralelos, com duas filas de aprovação, e confirmar numa
 // criava membro na outra. Agora Equipe é o único lugar: vagas, candidatos e
 // time confirmado juntos.
-const TAB_KEYS = ['resumo', 'equipe', 'despesas', 'recebimentos', 'estoque', 'produtos', 'consumo', 'repasses', 'fechamentos'] as const
-type TabKey = typeof TAB_KEYS[number]
+type TabKey = 'resumo' | 'equipe' | 'despesas' | 'recebimentos' | 'estoque' | 'produtos' | 'consumo' | 'repasses' | 'fechamentos'
 
 export default function EventDetail() {
   const { id } = useParams()
@@ -63,7 +62,9 @@ export default function EventDetail() {
   const [requesting, setRequesting] = useState(false)
   // /eventos/{id}?aba=produtos abre direto na aba (atalho que vem do Estoque).
   const [searchParams] = useSearchParams()
-  const [activeTab, setActiveTab] = useState<TabKey>(() => TAB_KEYS.find((k) => k === searchParams.get('aba')) ?? 'resumo')
+  // Aba que não existe ou que a pessoa não pode ver cai na primeira.
+  const [pickedTab, setActiveTab] = useState<string | null>(() => searchParams.get('aba'))
+  const activeTab: TabKey = tabs.find((t) => t.key === pickedTab)?.key ?? tabs[0].key
   const [pendingStaffing, setPendingStaffing] = useState(0)
   const [pendingExpenses, setPendingExpenses] = useState(0)
   // Se o evento tem vagas, o caminho é se candidatar a uma delas; o campo de
@@ -223,7 +224,7 @@ export default function EventDetail() {
             canCashier={canViewCashierTab(accessRole)}
             canStock={canViewStockTab(accessRole)}
             canFinance={canViewFinancialSummary(accessRole)}
-            onNavigate={(t) => setActiveTab(t as TabKey)}
+            onNavigate={setActiveTab}
           />
 
           {canViewFinancialSummary(accessRole) && (

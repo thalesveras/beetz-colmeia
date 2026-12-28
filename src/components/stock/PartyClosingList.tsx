@@ -15,7 +15,8 @@ const un = (n: number) => `${n.toLocaleString('pt-BR')} un`
 const bigButton = 'inline-flex items-center justify-center min-h-[44px] honey-gradient text-beetz-dark font-bold text-sm px-4 py-2.5 rounded-xl hover:brightness-105 transition'
 const quietLink = 'inline-flex items-center min-h-[40px] text-sm font-semibold underline underline-offset-2 text-beetz-dark/60 hover:text-beetz-dark'
 
-function Step({ state, title, children }: { state: 'feito' | 'parte' | 'aberto'; title: string; children: ReactNode }) {
+// aviso: o que falta, em amarelo. Verde só quando não falta nada.
+function Step({ state, aviso, title, children }: { state: 'feito' | 'parte' | 'aberto'; aviso?: string; title: string; children: ReactNode }) {
   const Icon = state === 'feito' ? CheckCircle2 : state === 'parte' ? CircleDashed : Circle
   return (
     <li className="flex gap-3">
@@ -25,7 +26,7 @@ function Step({ state, title, children }: { state: 'feito' | 'parte' | 'aberto';
           {title}
           {state !== 'aberto' && (
             <span className={`ml-1.5 text-xs font-semibold ${state === 'feito' ? 'text-green-700' : 'text-amber-700'}`}>
-              {state === 'feito' ? 'feito' : 'pela metade'}
+              {state === 'feito' ? 'feito' : aviso}
             </span>
           )}
         </p>
@@ -48,9 +49,13 @@ export default function PartyClosingList({ parties, canManage, onTurnover, onFix
       </p>
       <div className="space-y-2">
         {parties.map((p, i) => {
-          const next = p.units === 0 ? 'negativo' : p.sold === 'feito' ? 'virada' : 'vendido'
-          const nextLabel = { vendido: 'lançar o vendido', virada: 'fazer a virada', negativo: 'acertar o negativo' }[next]
-          const totalSold = p.informed + p.missing.length
+          // Vendido digitado que não baixou: digitar de novo não resolve, quem
+          // resolve é a conferência da sobra que existe na virada.
+          const soVirada = p.missing.length === 0 && (p.sold === 'feito' || p.notDeducted.length > 0)
+          const next = p.units === 0 ? 'negativo' : soVirada ? 'virada' : 'vendido'
+          const nextLabel = { vendido: p.sold === 'quase' ? 'conferir o vendido' : 'lançar o vendido', virada: p.sold === 'feito' ? 'fazer a virada' : 'conferir a sobra e fazer a virada', negativo: 'acertar o negativo' }[next]
+          const faltam = p.missing.length + p.notDeducted.length
+          const quase = faltam === 1 ? 'quase: falta 1 produto, confira' : `quase: faltam ${faltam} produtos, confira`
           return (
             <details key={p.eventId} open={i === 0} className="group bg-white rounded-2xl shadow-soft border border-beetz-dark/5">
               <summary className="cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden flex items-center gap-3 p-4">
@@ -70,17 +75,25 @@ export default function PartyClosingList({ parties, canManage, onTurnover, onFix
 
               <ol className="px-4 pb-4 space-y-4">
                 {p.units > 0 && (
-                  <Step state={p.sold === 'feito' || p.sold === 'parte' ? p.sold : 'aberto'} title="1. Lançar o vendido">
-                    {p.sold === 'nada' && <p>Ninguém informou o que foi vendido. Sem isso, a virada devolve pra central o que já saiu na venda.</p>}
+                  <Step
+                    state={p.sold === 'feito' ? 'feito' : p.sold === 'nada' || p.sold === 'sem-resposta' ? 'aberto' : 'parte'}
+                    aviso={p.sold === 'quase' ? quase : p.sold === 'sem-baixa' ? 'não saiu do estoque' : 'pela metade'}
+                    title="1. Lançar o vendido"
+                  >
+                    {p.sold === 'nada' && <p>Nenhum produto desta festa tem venda lançada. Sem isso, a virada devolve pra central o que já saiu na venda.</p>}
                     {p.sold === 'sem-resposta' && <p>Não consegui conferir agora se o vendido já foi lançado. Abra o evento e veja.</p>}
-                    {(p.sold === 'parte' || p.sold === 'feito') && (
+                    {p.informed > 0 && <p>{p.informed} de {p.informed + faltam} produtos com venda lançada.</p>}
+                    {p.notDeducted.length > 0 && (
                       <p>
-                        {p.informed} de {totalSold} produtos com venda lançada.
-                        {p.missing.length > 0 && <> Sem venda: <b>{shortList(p.missing)}</b>. {p.sold === 'parte' ? 'Confira se falta lançar.' : 'Se não venderam mesmo, pode seguir.'}</>}
+                        O vendido foi digitado, mas não saiu do estoque desta festa: <b>{shortList(p.notDeducted)}</b>.
+                        Na virada, digite a contagem de verdade do que sobrou.
                       </p>
                     )}
+                    {p.sold !== 'nada' && p.sold !== 'sem-resposta' && p.missing.length > 0 && (
+                      <p>Sem venda: <b>{shortList(p.missing)}</b>. Confira se falta lançar. Se não venderam nada, é só marcar isso na virada.</p>
+                    )}
                     <Link to={`/eventos/${p.eventId}?aba=produtos`} className={next === 'vendido' ? bigButton : quietLink}>
-                      {next === 'vendido' ? 'Lançar o vendido' : 'Ver o vendido'}
+                      {next !== 'vendido' ? 'Ver o vendido' : p.sold === 'quase' ? 'Conferir o vendido' : 'Lançar o vendido'}
                     </Link>
                   </Step>
                 )}
@@ -97,7 +110,7 @@ export default function PartyClosingList({ parties, canManage, onTurnover, onFix
                       ? <p className="font-semibold">Quem faz a virada é a gestão do estoque. Avise quando o vendido estiver lançado.</p>
                       : (
                         <button type="button" onClick={() => onTurnover(p.eventId)} className={next === 'virada' ? bigButton : quietLink}>
-                          {next === 'virada' ? 'Fazer a virada' : 'Ir pra virada mesmo assim'}
+                          {next === 'virada' ? 'Fazer a virada' : p.sold === 'quase' ? 'Já conferi, ir pra virada' : 'Ir pra virada mesmo assim'}
                         </button>
                       )}
                   </Step>

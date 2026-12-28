@@ -19,7 +19,7 @@ import ReservationsSection from '../components/stock/ReservationsSection'
 import InventoryCount from '../components/stock/InventoryCount'
 import ProductCatalog from '../components/stock/ProductCatalog'
 import PartyClosingList from '../components/stock/PartyClosingList'
-import { dayInFortaleza, daysBetween, getLastInventoryAt, getPartySales, listPendingParties, shortList, summarizeEventStocks, type PartySales } from '../lib/partyClosing'
+import { dayInFortaleza, daysBetween, getBalancesNow, getLastInventoryAt, getPartySales, listPendingParties, summarizeEventStocks, type PartySales } from '../lib/partyClosing'
 import { useAuth } from '../contexts/AuthContext'
 import { canEditOwnStock, canEditStock, canManageStockCatalog, canManageUsers, canViewStockTab } from '../lib/permissions'
 
@@ -400,7 +400,7 @@ function StockContent() {
   // ---- Festas que já passaram e ainda têm saldo, com o passo de cada uma.
   const eventStocks = useMemo(() => summarizeEventStocks(locations, balances, partySales), [locations, balances, partySales])
   const pendingParties = useMemo(
-    () => listPendingParties(events, locations, eventStocks, dayInFortaleza()),
+    () => listPendingParties(events, locations, eventStocks),
     [events, locations, eventStocks]
   )
 
@@ -451,15 +451,17 @@ function StockContent() {
   // inclui o que foi vendido, e a virada só anda com a pessoa dizendo que sabe.
   const turnStock = eventStocks.get(turnFromEventId)
   const turnNeedsOk = !!turnStock && turnStock.sold !== 'feito'
-  const turnReady = !!turnFromEventId && !!turnDest && (!turnNeedsOk || turnNoSalesOk)
+  const turnReady = !!turnFromEventId && !!turnDest && turnDest !== `event:${turnFromEventId}` && (!turnNeedsOk || turnNoSalesOk)
 
-  function pickTurnEvent(eventId: string) {
+  // paraCentral: o atalho do Resumo promete a central, então não herda o destino
+  // de uma escolha anterior. Destino igual à origem também não fica.
+  function pickTurnEvent(eventId: string, paraCentral = false) {
     setTurnFromEventId(eventId); setTurnArmed(false); setTurnResult(null); setTurnCounts({}); setTurnNoSalesOk(false)
     // Destino sugerido: o estoque CENTRAL (Privilege) — o caso
     // de longe mais comum. Dá pra trocar no select do lado.
-    if (eventId && !turnDest) {
+    if (eventId && (paraCentral || !turnDest || turnDest === `event:${eventId}`)) {
       const central = locations.find((l) => l.is_central)
-      if (central) setTurnDest(`loc:${central.id}`)
+      setTurnDest(central ? `loc:${central.id}` : '')
     }
   }
 
@@ -499,6 +501,12 @@ function StockContent() {
         //  2) com o saldo já igual ao contado, a MESMA RPC atômica do caminho
         //     rápido leva a sobra inteira de uma vez.
         // Se um ajuste falhar, nada foi transferido ainda — é só tentar de novo.
+        // Saldo da tela velho (repetição sem recarregar, alguém lançou junto)
+        // faria a diferença entrar em dobro: aí para antes de gravar.
+        const agora = await getBalancesNow([...new Set(items.map((b) => b.stock_location_id))])
+        if (items.some((b) => (agora.get(turnKey(b)) ?? 0) !== b.balance)) {
+          throw new Error('O saldo desta festa mudou depois que a tela carregou. Nada foi gravado agora. Confira os números de novo e confirme.')
+        }
         let ajustes = 0
         for (const b of items) {
           const conferido = countedOf(b)
@@ -523,16 +531,17 @@ function StockContent() {
         setTurnResult(`Virada feita: ${moved.length} produto(s), ${unidades} un transferidas · ${ajustes} ajuste(s) de conferência registrados no histórico.`)
       }
       setTurnFromEventId(''); setTurnDest(''); setTurnCounts({})
-      load()
     } catch (err) {
       setTurnResult(err instanceof Error ? err.message : 'Erro na virada.')
-      // Recarrega mesmo no erro: se algum ajuste entrou, a tela precisa
-      // mostrar o saldo de agora pra próxima tentativa partir do número certo.
-      load()
-    } finally {
-      setTurnSaving(false)
-      setTurnArmed(false)
     }
+    // Recarrega mesmo no erro: se algum ajuste entrou, a tela precisa mostrar o
+    // saldo de agora pra próxima tentativa partir do número certo. O botão só
+    // volta depois disso.
+    try { await load(true) } catch {
+      setTurnResult((r) => `${r ?? ''} Não consegui atualizar os números da tela, abra o Estoque de novo antes de continuar.`)
+    }
+    setTurnSaving(false)
+    setTurnArmed(false)
   }
 
   const movementTypeOptions = useMemo(
@@ -712,7 +721,7 @@ function StockContent() {
 
           <PartyClosingList
             parties={pendingParties} canManage={canManageCatalog}
-            onTurnover={(eventId) => { pickTurnEvent(eventId); goTo('transferencias', 'virada') }}
+            onTurnover={(eventId) => { pickTurnEvent(eventId, true); goTo('transferencias', 'virada') }}
             onFixNegatives={(locationId) => { setInventoryLocationId(locationId); goTo('inventario') }}
           />
 
@@ -1262,28 +1271,31 @@ function StockContent() {
                     </optgroup>
                   </select>
                 </div>
-                {turnStock && (turnNeedsOk || turnStock.missing.length > 0) && (
-                  <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 mt-3">
-                    {turnStock.sold === 'feito' ? (
-                      <p>Sem venda lançada: <b>{shortList(turnStock.missing, 5)}</b>. Se algum vendeu, lance antes de virar.</p>
-                    ) : (<>
-                      <p>
-                        {turnStock.sold === 'nada' && <>⚠️ Ninguém lançou o vendido deste evento. Os números abaixo ainda <b>incluem o que foi vendido</b>.</>}
-                        {turnStock.sold === 'parte' && <>⚠️ O vendido está pela metade. Falta: <b>{shortList(turnStock.missing, 5)}</b>.</>}
-                        {turnStock.sold === 'sem-resposta' && <>⚠️ Não consegui conferir se o vendido deste evento já foi lançado.</>}
-                        {' '}Lance antes de virar, ou digite aqui a contagem física de cada produto.
-                      </p>
-                      <Link to={`/eventos/${turnFromEventId}?aba=produtos`} className="inline-flex items-center min-h-[40px] text-sm font-bold underline underline-offset-2">
-                        Lançar o vendido
-                      </Link>
-                      <label className="flex items-center gap-3 min-h-[44px] text-sm font-semibold cursor-pointer">
-                        <input
-                          type="checkbox" className="w-5 h-5 shrink-0 accent-beetz-dark" checked={turnNoSalesOk}
-                          onChange={(e) => { setTurnNoSalesOk(e.target.checked); setTurnArmed(false) }}
-                        />
-                        {turnStock.sold === 'nada' ? 'Nada foi vendido nesta festa, ou já contei e quero virar mesmo assim' : 'Já conferi e quero virar mesmo assim'}
-                      </label>
-                    </>)}
+                {turnStock && turnNeedsOk && (
+                  <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 mt-3 space-y-1.5">
+                    {turnStock.sold === 'nada' && <p>⚠️ Nenhum produto desta festa tem venda lançada. Os números abaixo ainda <b>incluem o que foi vendido</b>.</p>}
+                    {turnStock.sold === 'sem-resposta' && <p>⚠️ Não consegui conferir se o vendido deste evento já foi lançado.</p>}
+                    {turnStock.notDeducted.length > 0 && (
+                      <p>⚠️ O vendido foi digitado, mas não saiu do estoque desta festa: <b>{turnStock.notDeducted.join(', ')}</b>. Os números abaixo podem estar maiores que a sobra de verdade.</p>
+                    )}
+                    {turnStock.sold !== 'nada' && turnStock.missing.length > 0 && turnStock.sold !== 'sem-resposta' && (
+                      <p>⚠️ Sem venda lançada ({turnStock.missing.length}): <b>{turnStock.missing.join(', ')}</b>.</p>
+                    )}
+                    <p>
+                      {turnStock.sold === 'sem-baixa' && turnStock.missing.length === 0 ? 'Digite' : 'Se algum vendeu, lance antes de virar, ou digite'} aqui a contagem física de cada produto.
+                    </p>
+                    <Link to={`/eventos/${turnFromEventId}?aba=produtos`} className="inline-flex items-center min-h-[40px] text-sm font-bold underline underline-offset-2">
+                      {turnStock.missing.length > 0 ? 'Lançar o vendido' : 'Ver o vendido'}
+                    </Link>
+                    <label className="flex items-center gap-3 min-h-[44px] text-sm font-semibold cursor-pointer">
+                      <input
+                        type="checkbox" className="w-5 h-5 shrink-0 accent-beetz-dark" checked={turnNoSalesOk}
+                        onChange={(e) => { setTurnNoSalesOk(e.target.checked); setTurnArmed(false) }}
+                      />
+                      {turnStock.sold === 'nada' ? 'Nada foi vendido nesta festa, ou já contei. Pode fazer a virada'
+                        : turnStock.sold === 'sem-resposta' || turnStock.notDeducted.length > 0 ? 'Já conferi a sobra, pode fazer a virada'
+                        : 'Esses não venderam nada, ou já contei. Pode fazer a virada'}
+                    </label>
                   </div>
                 )}
                 {turnFromEventId && (
