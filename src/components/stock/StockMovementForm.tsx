@@ -3,8 +3,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Minus, Plus, Search, X } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
 import { canAddExpense } from '../../lib/permissions'
-import { createExpense, createStockMovement, getStockBalances, isPositiveMovementType, listEvents, listProducts, listStockLocations, transferStock } from '../../lib/dataService'
-import type { EventItem, MovementType, Product, StockBalance, StockLocation } from '../../lib/types'
+import { createExpense, createStockMovement, isPositiveMovementType, listEvents, listProducts, listStockLocations, transferStock } from '../../lib/dataService'
+import { enviosRepetidos, quandoFoi, saidasNegativas, saldosDoEstoque, type EnvioRepetido, type SaldoPorProduto } from '../../lib/saidaEstoque'
+import type { EventItem, MovementType, Product, StockLocation } from '../../lib/types'
 
 const inputClass = 'w-full border border-beetz-dark/15 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-beetz-yellow'
 // 'Entrada'/'Saída' genéricos seguem válidos no banco (dados antigos), mas o
@@ -22,6 +23,15 @@ const movementTypes: MovementType[] = ['Compra', 'Ajuste (entrada)', 'Ajuste (sa
 // (com evento obrigatório) ou dois lançamentos soltos na mão.
 type FormType = MovementType | 'Transferência'
 const formTypes: FormType[] = [...movementTypes, 'Transferência']
+
+// Motivos prontos do ajuste, pra tocar e seguir. Nenhum pode começar com
+// "Inventário físico": nota assim num ajuste dispara o alerta de divergência.
+const motivosAjuste: Partial<Record<FormType, string[]>> = {
+  'Ajuste (entrada)': ['Correção de lançamento errado', 'Contagem', 'Bonificação do fornecedor'],
+  'Ajuste (saída)': ['Correção de lançamento errado', 'Contagem', 'Devolução ao fornecedor']
+}
+
+const formatarQtd = (n: number) => n.toLocaleString('pt-BR', { maximumFractionDigits: 2 })
 
 // Modelo de CESTA: a caminhonete chega com 15 produtos e a pessoa lança tudo
 // numa sessão só — o contexto (tipo, estoque, evento, observação) é definido
@@ -43,7 +53,8 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
   const [products, setProducts] = useState<Product[]>([])
   const [locations, setLocations] = useState<StockLocation[]>([])
   const [events, setEvents] = useState<EventItem[]>([])
-  const [balances, setBalances] = useState<StockBalance[]>([])
+  // null = ainda não deu pra ler o saldo do estoque escolhido (não é zero).
+  const [saldos, setSaldos] = useState<SaldoPorProduto | null>(null)
   const [saving, setSaving] = useState(false)
 
   const [busca, setBusca] = useState('')
@@ -69,9 +80,16 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
   useEffect(() => {
     listProducts().then(setProducts)
     listStockLocations().then(setLocations)
-    getStockBalances().then(setBalances)
     if (!fixedEventId) listEvents().then(setEvents)
   }, [fixedEventId])
+
+  useEffect(() => {
+    setSaldos(null)
+    if (!locationId) return
+    let atual = true
+    saldosDoEstoque(locationId).then((s) => { if (atual) setSaldos(s) }, () => undefined)
+    return () => { atual = false }
+  }, [locationId])
 
   const isTransfer = movementType === 'Transferência'
   // Compra e Ajuste são patrimônio da empresa: o banco RECUSA vínculo com
@@ -125,22 +143,52 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cesta, productId, quantity, unitCost, itemAtualValido, emFardos])
 
-  // Aviso não-bloqueante de saldo negativo, agora somando a SESSÃO inteira:
-  // 3 itens do mesmo produto na cesta contam juntos contra o saldo. Não
-  // impede o registro — às vezes o saldo real já está errado e a
-  // movimentação é justamente pra corrigir isso.
-  const negativos = useMemo(() => {
-    if (!locationId || !isOutgoing) return []
-    const porProduto = new Map<string, number>()
-    itensDaSessao.forEach((i) => porProduto.set(i.productId, (porProduto.get(i.productId) ?? 0) + i.quantity))
-    const avisos: { nome: string; saldo: number; resulta: number }[] = []
-    porProduto.forEach((qtd, pid) => {
-      const saldo = balances.find((b) => b.product_id === pid && b.stock_location_id === locationId)?.balance ?? 0
-      if (qtd > 0 && saldo - qtd < 0) avisos.push({ nome: nomeProduto(pid), saldo, resulta: saldo - qtd })
-    })
-    return avisos
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itensDaSessao, locationId, isOutgoing, balances, products])
+  // Saída que deixa o estoque negativo: não impede (às vezes o papel é que
+  // está errado), mas pede um "eu conferi" de quem está mandando. A marcação
+  // vale pra exatamente o que foi conferido: mudou item, estoque, tipo ou
+  // saldo, a chave muda e a caixinha volta desmarcada.
+  const calcularNegativos = (s: SaldoPorProduto | null) => (locationId && isOutgoing && s ? saidasNegativas(itensDaSessao, s) : [])
+  const chaveSessao = JSON.stringify([movementType, locationId, isTransfer ? toLocationId : '', itensDaSessao.map((i) => [i.productId, i.quantity])])
+  const chaveDe = (achados: unknown[]) => chaveSessao + JSON.stringify(achados)
+  const negativos = calcularNegativos(saldos)
+  const chaveNegativos = chaveDe(negativos)
+  const [conferidoEm, setConferidoEm] = useState('')
+  const [saldoMudouEm, setSaldoMudouEm] = useState('')
+  const faltaConferir = negativos.length > 0 && conferidoEm !== chaveNegativos
+
+  // Mesma carga duas vezes: a busca acontece na hora de transferir, e o
+  // resultado só vale enquanto a transferência for a mesma.
+  const [envioRepetido, setEnvioRepetido] = useState<{ sessao: string; itens: EnvioRepetido[] } | null>(null)
+  const repetidos = envioRepetido?.sessao === chaveSessao ? envioRepetido.itens : []
+  const chaveRepetidos = chaveDe(repetidos)
+  const [outroEnvioEm, setOutroEnvioEm] = useState('')
+  const faltaConfirmarEnvio = repetidos.length > 0 && outroEnvioEm !== chaveRepetidos
+  const repetidosPorHora = new Map<string, string[]>()
+  repetidos.forEach((r) => {
+    const quando = quandoFoi(r.enviadoEm)
+    repetidosPorHora.set(quando, [...(repetidosPorHora.get(quando) ?? []), `${nomeProduto(r.productId)} (${formatarQtd(r.quantity)})`])
+  })
+
+  useEffect(() => { setConferidoEm(''); setOutroEnvioEm('') }, [chaveSessao])
+
+  const motivos = motivosAjuste[movementType]
+
+  // Relê o saldo e procura envio igual logo antes de gravar: a tela pode estar
+  // aberta há um tempão. Devolve false quando apareceu algo que a pessoa ainda
+  // não viu. Se a leitura falhar, segue com o que já estava na tela.
+  async function conferirAntesDeGravar(): Promise<boolean> {
+    const [saldosAgora, repetidosAgora] = await Promise.all([
+      isOutgoing ? saldosDoEstoque(locationId).catch(() => saldos) : null,
+      isTransfer ? enviosRepetidos(itensDaSessao, locationId, toLocationId).catch(() => []) : []
+    ])
+    if (saldosAgora) setSaldos(saldosAgora)
+    setEnvioRepetido({ sessao: chaveSessao, itens: repetidosAgora })
+    const negativosAgora = calcularNegativos(saldosAgora)
+    const chaveAgora = chaveDe(negativosAgora)
+    const saldoOk = negativosAgora.length === 0 || chaveAgora === conferidoEm
+    if (!saldoOk && saldos) setSaldoMudouEm(chaveAgora)
+    return saldoOk && (repetidosAgora.length === 0 || chaveDe(repetidosAgora) === outroEnvioEm)
+  }
 
   const totalCompraSessao = itensDaSessao.reduce((s, i) => s + i.quantity * parseCost(i.unitCost), 0)
   const algumPrecoNaSessao = itensDaSessao.some((i) => i.unitCost.trim())
@@ -178,7 +226,13 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
         return
       }
     }
+    const nota = notes.trim()
+    if (motivos && !nota) return
     setSaving(true)
+    if (!(await conferirAntesDeGravar())) {
+      setSaving(false)
+      return
+    }
 
     // Registra item a item e reporta o que falhou SEM desfazer o que entrou —
     // meio caminho andado é melhor que recomeçar a lista dos 15 produtos.
@@ -190,7 +244,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
         if (isTransfer) {
           await transferStock({
             product_id: item.productId, from_location_id: locationId,
-            to_location_id: toLocationId, quantity: item.quantity, notes: notes || null
+            to_location_id: toLocationId, quantity: item.quantity, notes: nota || null
           })
         } else {
           // Preço só em Compra: alimenta o custo médio (product_avg_costs) e o
@@ -203,7 +257,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
             movement_type: movementType as MovementType,
             quantity: item.quantity,
             unit_cost: parsedCost,
-            notes: notes || null,
+            notes: nota || null,
             created_by: userId
           })
           // Compra com preço gera a despesa vinculada à movimentação (uma por
@@ -248,6 +302,8 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
       // Antes a cesta inteira era limpa e os itens que falharam sumiam.
       setCesta(itensComFalha)
       setProductId(''); setBusca(''); setQuantity(1); setUnitCost(''); setEmFardos(false)
+      // O que entrou já mexeu no saldo: a conferência do que sobrou parte dele.
+      if (isOutgoing) saldosDoEstoque(locationId).then(setSaldos, () => undefined)
       return
     }
     if (sucessos > 0) {
@@ -444,15 +500,6 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
         </button>
       </div>
 
-      {negativos.length > 0 && (
-        <div className="flex items-start gap-1.5 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
-          <span>
-            {negativos.map((n) => `${n.nome}: saldo ${n.saldo}, essa saída deixa ${n.resulta}`).join(' · ')} — negativo.
-          </span>
-        </div>
-      )}
-
       {movementType === 'Compra' && algumPrecoNaSessao && !allowExpense && (
         <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
           Seu perfil não lança despesas: a compra entra no estoque e alguém do Financeiro registra o gasto.
@@ -469,13 +516,63 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
       )}
 
       <div>
-        <label className="text-sm font-medium block mb-1">Observações</label>
-        <input className={inputClass} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={totalItens > 1 ? 'Vale pra todos os itens da lista' : ''} />
+        <label htmlFor="mov-notas" className="text-sm font-medium block mb-1">{motivos ? 'Motivo do ajuste' : 'Observações'}</label>
+        {motivos && (
+          <div className="flex flex-wrap gap-2 mb-2">
+            {motivos.map((m) => (
+              <button type="button" key={m} onClick={() => setNotes(m)}
+                className={`text-xs font-semibold px-3 min-h-[40px] rounded-xl border transition-colors ${
+                  notes === m ? 'bg-beetz-yellow border-beetz-yellow text-beetz-dark' : 'border-beetz-dark/15 text-beetz-dark/70 bg-white'
+                }`}>
+                {m}
+              </button>
+            ))}
+          </div>
+        )}
+        <input id="mov-notas" className={inputClass} value={notes} onChange={(e) => setNotes(e.target.value)}
+          required={!!motivos} pattern={motivos ? '.*\\S.*' : undefined} title={motivos ? 'Conte o motivo do ajuste' : undefined}
+          placeholder={motivos ? 'Toque num motivo ou escreva o seu' : totalItens > 1 ? 'Vale pra todos os itens da lista' : ''} />
       </div>
+
+      {negativos.length > 0 && (
+        <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-3 space-y-2">
+          {saldoMudouEm === chaveNegativos && (
+            <p role="alert" className="font-bold">O saldo mudou enquanto esta tela estava aberta. Confira de novo.</p>
+          )}
+          <p className="flex items-start gap-1.5 font-semibold">
+            <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+            {negativos.length > 1 ? 'Estes produtos vão ficar negativos no estoque:' : 'Este produto vai ficar negativo no estoque:'}
+          </p>
+          <ul className="space-y-1 text-xs">
+            {negativos.map((n) => (
+              <li key={n.productId}><b>{nomeProduto(n.productId)}</b>: tem {formatarQtd(n.saldo)}, vai ficar em {formatarQtd(n.resulta)}</li>
+            ))}
+          </ul>
+          <label className="flex items-center gap-2.5 min-h-[40px] cursor-pointer font-semibold">
+            <input type="checkbox" checked={!faltaConferir} onChange={(e) => setConferidoEm(e.target.checked ? chaveNegativos : '')}
+              className="w-5 h-5 shrink-0 rounded border-beetz-dark/20" />
+            Eu conferi: essa mercadoria existe de verdade
+          </label>
+          <p className="text-xs">O que costuma resolver: falta lançar a compra ou fazer a virada de uma festa que já passou.</p>
+        </div>
+      )}
+
+      {repetidos.length > 0 && (
+        <div role="alert" className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-3 space-y-2">
+          {[...repetidosPorHora].map(([quando, produtos]) => (
+            <p key={quando}><b>Isto já foi enviado {quando}:</b> {produtos.join(', ')}</p>
+          ))}
+          <label className="flex items-center gap-2.5 min-h-[40px] cursor-pointer font-semibold">
+            <input type="checkbox" checked={!faltaConfirmarEnvio} onChange={(e) => setOutroEnvioEm(e.target.checked ? chaveRepetidos : '')}
+              className="w-5 h-5 shrink-0 rounded border-beetz-dark/20" />
+            É outro envio, pode mandar
+          </label>
+        </div>
+      )}
 
       <button
         type="submit"
-        disabled={saving || totalItens === 0 || !locationId || (isTransfer && (!toLocationId || toLocationId === locationId))}
+        disabled={saving || totalItens === 0 || !locationId || faltaConferir || faltaConfirmarEnvio || (isTransfer && (!toLocationId || toLocationId === locationId))}
         className="w-full sm:w-auto honey-gradient text-beetz-dark font-bold px-6 py-3 rounded-xl text-sm disabled:opacity-60"
       >
         {saving
