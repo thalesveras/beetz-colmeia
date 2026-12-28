@@ -70,7 +70,7 @@ begin
       || case when v_n > 5 then '; e mais ' || (v_n - 5) || '.' else '.' end
       || case when v_sem_vendido > 0
            then ' Lance o vendido (falta em ' || v_sem_vendido || ') antes de fazer a virada.'
-           else ' Faça a virada pra sobra voltar pra central.' end;
+           else ' Confira o vendido e faça a virada pra sobra voltar pra central.' end;
   end if;
 
   -- 2) Estoque parado: saldo fora das festas, sem movimentação há p_idle_days.
@@ -124,7 +124,8 @@ begin
            select 1 from public.stock_balances b
            join public.stock_locations sl on sl.id = b.stock_location_id
            join public.events e on e.id = sl.event_id
-           where b.balance > 0 and e.status <> 'Cancelado' and e.event_date < v_hoje)
+           where b.balance > 0 and e.status <> 'Cancelado'
+             and greatest(e.event_date, e.end_date) < v_hoje)
          then 'Faça primeiro as viradas pendentes e depois conte, senão a sobra entra duas vezes.'
          else 'Conte e registre em Estoque, na aba Contagem.' end;
   end if;
