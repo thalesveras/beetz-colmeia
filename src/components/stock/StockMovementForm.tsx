@@ -4,7 +4,7 @@ import { AlertTriangle, Minus, Plus, Search, X } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
 import { canAddExpense } from '../../lib/permissions'
 import { createExpense, createStockMovement, isPositiveMovementType, listEvents, listProducts, listStockLocations, transferStock } from '../../lib/dataService'
-import { converterPrecoFardo, numeroParaCampo, parseNumeroBR } from '../../lib/numeroBR'
+import { converterPrecoFardo, numeroParaCampo, parseNumeroBR, precoLongeDaReferencia } from '../../lib/numeroBR'
 import { enviosRepetidos, quandoFoi, saidasNegativas, saldosDoEstoque, type EnvioRepetido, type SaldoPorProduto } from '../../lib/saidaEstoque'
 import type { EventItem, MovementType, Product, StockLocation } from '../../lib/types'
 
@@ -31,8 +31,10 @@ const motivosAjuste: Partial<Record<FormType, string[]>> = {
   'Ajuste (entrada)': ['Correção de lançamento errado', 'Contagem', 'Bonificação do fornecedor'],
   'Ajuste (saída)': ['Correção de lançamento errado', 'Contagem', 'Devolução ao fornecedor']
 }
+const todosOsMotivos = Object.values(motivosAjuste).flat()
 
 const formatarQtd = (n: number) => n.toLocaleString('pt-BR', { maximumFractionDigits: 2 })
+const formatarPreco = (n: number) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 4 })
 
 // Modelo de CESTA: a caminhonete chega com 15 produtos e a pessoa lança tudo
 // numa sessão só — o contexto (tipo, estoque, evento, observação) é definido
@@ -65,8 +67,15 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
   const [toLocationId, setToLocationId] = useState('')
   const [eventId, setEventId] = useState(fixedEventId || '')
   const [movementType, setMovementType] = useState<FormType>('Compra')
-  const [quantity, setQuantity] = useState(1)
+  // Quantidade fica como texto, igual ao preço: num campo numérico o navegador
+  // lia "1.250" como um e vinte e cinco.
+  const [qtdTexto, setQtdTexto] = useState('1')
+  const quantity = Math.round(parseNumeroBR(qtdTexto) * 100) / 100
+  const somarQtd = (n: number) => setQtdTexto((t) => numeroParaCampo(Math.max(1, Math.round(parseNumeroBR(t) + n))))
   const [unitCost, setUnitCost] = useState('')
+  // true = a pessoa digitou o preço; false = foi o app que preencheu.
+  const [precoDigitado, setPrecoDigitado] = useState(false)
+  function preencherPreco(preco: string) { setUnitCost(preco); setPrecoDigitado(false) }
   const [cesta, setCesta] = useState<ItemCesta[]>([])
   // Ligado por padrão: o vínculo estoque↔financeiro é opcional no modelo, mas
   // opcional-desligado é o campo que ninguém preenche. Quem NÃO quiser a
@@ -128,12 +137,20 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
     quantity: Math.round(quantity * fatorFardo * 100) / 100,
     unitCost: fatorFardo > 1 ? converterPrecoFardo(unitCost, upp, false) : unitCost
   })
-  // O preço do campo acompanha a troca: o custo de referência vem por unidade,
-  // e sem converter ele era dividido pelo fardo de novo na hora de gravar.
+  // O preço que o app preencheu acompanha a troca: o custo de referência vem
+  // por unidade, e sem converter ele era dividido pelo fardo de novo na hora de
+  // gravar. O que a pessoa digitou fica como está (muita gente põe o preço do
+  // fardo antes de tocar em "Fardos").
   function trocarFardo(paraFardos: boolean) {
     if (paraFardos === emFardos) return
     setEmFardos(paraFardos)
-    setUnitCost((c) => converterPrecoFardo(c, upp, paraFardos))
+    if (!precoDigitado) preencherPreco(converterPrecoFardo(unitCost, upp, paraFardos))
+  }
+
+  // Motivo pronto é do ajuste em que foi tocado: não pode ir junto pra Perda.
+  function trocarTipo(t: FormType) {
+    if (t !== movementType && todosOsMotivos.includes(notes)) setNotes('')
+    setMovementType(t)
   }
 
   // Compra sem preço não existe mais: sem preço o estoque não vale dinheiro.
@@ -176,6 +193,18 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
 
   useEffect(() => { setConferidoEm(''); setOutroEnvioEm('') }, [chaveSessao])
 
+  // Preço muito longe do custo de referência costuma ser vírgula trocada por
+  // ponto ("4.167" vira quatro mil) ou preço do fardo lançado como unidade.
+  const precosEstranhos = movementType !== 'Compra' ? [] : itensDaSessao.flatMap((i) => {
+    const preco = parseNumeroBR(i.unitCost)
+    const ref = products.find((p) => p.id === i.productId)?.reference_cost ?? 0
+    return precoLongeDaReferencia(preco, ref) ? [{ productId: i.productId, preco, ref }] : []
+  })
+  const chavePrecos = JSON.stringify(precosEstranhos)
+  const [precoConferidoEm, setPrecoConferidoEm] = useState('')
+  const faltaConferirPreco = precosEstranhos.length > 0 && precoConferidoEm !== chavePrecos
+  useEffect(() => { setPrecoConferidoEm('') }, [chavePrecos])
+
   const motivos = motivosAjuste[movementType]
 
   // Relê o saldo e procura envio igual logo antes de gravar: a tela pode estar
@@ -213,7 +242,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
       }
       return [...prev, efetivo]
     })
-    setProductId(''); setQuantity(1); setUnitCost(''); setBusca(''); setEmFardos(false)
+    setProductId(''); setQtdTexto('1'); preencherPreco(''); setBusca(''); setEmFardos(false)
     buscaRef.current?.focus()
   }
 
@@ -306,13 +335,13 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
       // e mantém estoque/observações: é só corrigir e registrar outra vez.
       // Antes a cesta inteira era limpa e os itens que falharam sumiam.
       setCesta(itensComFalha)
-      setProductId(''); setBusca(''); setQuantity(1); setUnitCost(''); setEmFardos(false)
+      setProductId(''); setBusca(''); setQtdTexto('1'); preencherPreco(''); setEmFardos(false)
       // O que entrou já mexeu no saldo: a conferência do que sobrou parte dele.
       if (isOutgoing) saldosDoEstoque(locationId).then(setSaldos, () => undefined)
       return
     }
     if (sucessos > 0) {
-      setCesta([]); setProductId(''); setBusca(''); setLocationId(''); setToLocationId(''); setQuantity(1); setUnitCost(''); setNotes('')
+      setCesta([]); setProductId(''); setBusca(''); setLocationId(''); setToLocationId(''); setQtdTexto('1'); preencherPreco(''); setNotes('')
       if (!fixedEventId) setEventId('')
       onSaved()
     }
@@ -327,7 +356,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {formTypes.map((t) => (
             <button
-              type="button" key={t} onClick={() => setMovementType(t)}
+              type="button" key={t} onClick={() => trocarTipo(t)}
               className={`text-sm font-medium px-3 py-2.5 rounded-xl border transition-colors ${
                 movementType === t ? 'bg-beetz-yellow border-beetz-yellow text-beetz-dark' : 'border-beetz-dark/15 text-beetz-dark/70 bg-white'
               }`}
@@ -401,7 +430,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
             {cesta.map((i, ix) => (
               <div key={`${i.productId}-${ix}`} className="flex items-center gap-2 bg-beetz-gray rounded-lg px-3 py-2">
                 <span className="flex-1 min-w-0 truncate text-sm font-medium">{nomeProduto(i.productId)}</span>
-                <span className="text-xs font-bold bg-beetz-yellow/60 text-beetz-dark px-2 py-0.5 rounded-full shrink-0">{i.quantity}</span>
+                <span className="text-xs font-bold bg-beetz-yellow/60 text-beetz-dark px-2 py-0.5 rounded-full shrink-0">{formatarQtd(i.quantity)}</span>
                 {movementType === 'Compra' && i.unitCost.trim() && (
                   <span className="text-xs text-beetz-dark/50 shrink-0 hidden sm:inline">
                     × {parseNumeroBR(i.unitCost).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
@@ -430,10 +459,9 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
           setProductId(e.target.value); setEmFardos(false)
           // Compra: pré-preenche o preço com o custo de referência do produto
           // (ajustável) — a pessoa só digita quando o preço mudou de verdade.
-          if (movementType === 'Compra') {
-            const ref = products.find((p) => p.id === e.target.value)?.reference_cost
-            setUnitCost(ref != null && ref > 0 ? numeroParaCampo(ref) : '')
-          }
+          // Nos outros tipos limpa, pra o preço do produto anterior não voltar.
+          const ref = movementType === 'Compra' ? products.find((p) => p.id === e.target.value)?.reference_cost : null
+          preencherPreco(ref != null && ref > 0 ? numeroParaCampo(ref) : '')
         }}>
           <option value="">{busca.trim() ? `Selecionar (${produtosFiltrados.length} na busca)...` : 'Selecionar produto...'}</option>
           {produtosFiltrados.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.unit})</option>)}
@@ -455,7 +483,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
             </div>
             {emFardos && quantity > 0 && (
               <span className="text-xs font-semibold text-beetz-dark/60">
-                = {Math.round(quantity * upp * 100) / 100} unidades
+                = {formatarQtd(quantity * upp)} unidades
                 {movementType === 'Compra' && unitCost.trim()
                   ? ` · ${(parseNumeroBR(unitCost) / upp).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}/un`
                   : ''}
@@ -464,28 +492,38 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
           </div>
         )}
 
-        <div className={movementType === 'Compra' ? 'grid grid-cols-2 gap-3' : ''}>
+        {/* No celular um embaixo do outro: lado a lado não cabia nem ver a
+            quantidade digitada entre o menos e o mais. */}
+        <div className={movementType === 'Compra' ? 'grid sm:grid-cols-2 gap-3' : ''}>
           <div>
             <label className="text-xs font-medium text-beetz-dark/60 block mb-1">{emFardos && upp > 1 ? 'Fardos' : 'Quantidade'}</label>
             <div className="flex items-stretch gap-1.5">
-              <button type="button" onClick={() => setQuantity((q) => Math.max(1, Math.round(q - 1)))}
+              <button type="button" onClick={() => somarQtd(-1)}
                 className="px-3 rounded-xl border border-beetz-dark/15 bg-beetz-gray text-beetz-dark shrink-0 active:scale-95 transition">
                 <Minus size={15} />
               </button>
-              <input type="number" min={0.01} step="0.01" inputMode="decimal" required={cesta.length === 0}
-                className={inputClass + ' min-w-0 text-center'} value={quantity}
-                onChange={(e) => setQuantity(Number(e.target.value))} />
-              <button type="button" onClick={() => setQuantity((q) => Math.round(q + 1))}
+              {/* Produto escolhido com quantidade ilegível trava o envio: com a
+                  lista cheia, esse item sumiria calado. O preço faz igual. */}
+              <input type="text" inputMode="decimal" required={cesta.length === 0}
+                ref={(el) => el?.setCustomValidity(productId && !(quantity > 0) ? 'Digite uma quantidade maior que zero' : '')}
+                className={inputClass + ' min-w-0 text-center'} value={qtdTexto}
+                onChange={(e) => setQtdTexto(e.target.value)} />
+              <button type="button" onClick={() => somarQtd(1)}
                 className="px-3 rounded-xl border border-beetz-dark/15 bg-beetz-gray text-beetz-dark shrink-0 active:scale-95 transition">
                 <Plus size={15} />
               </button>
             </div>
+            {/* Só aparece quando o app leu diferente do que está escrito. */}
+            {fatorFardo === 1 && quantity > 0 && quantity !== Number(qtdTexto.replace(',', '.')) && (
+              <p className="text-xs font-semibold text-beetz-dark/60 mt-1 text-center">= {formatarQtd(quantity)} un</p>
+            )}
           </div>
           {movementType === 'Compra' && (
             <div>
               <label className="text-xs font-medium text-beetz-dark/60 block mb-1">{emFardos && upp > 1 ? 'Preço do fardo (R$)' : 'Preço unitário (R$)'}</label>
               <input type="text" inputMode="decimal" placeholder="Ex: 4,50" required={cesta.length === 0} className={inputClass + ' min-w-0'}
-                value={unitCost} onChange={(e) => setUnitCost(e.target.value)} />
+                ref={(el) => el?.setCustomValidity(productId && !(parseNumeroBR(unitCost) > 0) ? 'Digite o preço' : '')}
+                value={unitCost} onChange={(e) => { setUnitCost(e.target.value); setPrecoDigitado(true) }} />
             </div>
           )}
         </div>
@@ -539,6 +577,24 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
           placeholder={motivos ? 'Toque num motivo ou escreva o seu' : totalItens > 1 ? 'Vale pra todos os itens da lista' : ''} />
       </div>
 
+      {precosEstranhos.length > 0 && (
+        <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-3 space-y-2">
+          <p className="flex items-start gap-1.5 font-semibold">
+            <AlertTriangle size={15} className="shrink-0 mt-0.5" /> Preço muito diferente do custo de referência:
+          </p>
+          <ul className="space-y-1 text-xs">
+            {precosEstranhos.map((p, ix) => (
+              <li key={ix}><b>{nomeProduto(p.productId)}</b>: {formatarPreco(p.preco)} por unidade, a referência é {formatarPreco(p.ref)}</li>
+            ))}
+          </ul>
+          <label className="flex items-center gap-2.5 min-h-[40px] cursor-pointer font-semibold">
+            <input type="checkbox" checked={!faltaConferirPreco} onChange={(e) => setPrecoConferidoEm(e.target.checked ? chavePrecos : '')}
+              className="w-5 h-5 shrink-0 rounded border-beetz-dark/20" />
+            Eu conferi: o preço está certo
+          </label>
+        </div>
+      )}
+
       {negativos.length > 0 && (
         <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-3 space-y-2">
           {saldoMudouEm === chaveNegativos && (
@@ -556,7 +612,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
           <label className="flex items-center gap-2.5 min-h-[40px] cursor-pointer font-semibold">
             <input type="checkbox" checked={!faltaConferir} onChange={(e) => setConferidoEm(e.target.checked ? chaveNegativos : '')}
               className="w-5 h-5 shrink-0 rounded border-beetz-dark/20" />
-            Eu conferi: essa mercadoria existe de verdade
+            {isTransfer ? 'Eu conferi: essa mercadoria existe de verdade' : 'Eu conferi: a quantidade está certa'}
           </label>
           <p className="text-xs">O que costuma resolver: falta lançar a compra ou fazer a virada de uma festa que já passou.</p>
         </div>
@@ -577,7 +633,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
 
       <button
         type="submit"
-        disabled={saving || totalItens === 0 || !locationId || faltaConferir || faltaConfirmarEnvio || (isTransfer && (!toLocationId || toLocationId === locationId))}
+        disabled={saving || totalItens === 0 || !locationId || faltaConferir || faltaConferirPreco || faltaConfirmarEnvio || (isTransfer && (!toLocationId || toLocationId === locationId))}
         className="w-full sm:w-auto honey-gradient text-beetz-dark font-bold px-6 py-3 rounded-xl text-sm disabled:opacity-60"
       >
         {saving

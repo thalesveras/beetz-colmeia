@@ -21,3 +21,8 @@ export function converterPrecoFardo(texto: string, unidadesPorFardo: number, par
     ? Math.round(preco * unidadesPorFardo * 100) / 100
     : Math.round((preco / unidadesPorFardo) * 10000) / 10000)
 }
+
+// Mais de 10 vezes o custo de referência, ou menos de um décimo dele. Sem
+// referência não tem com o que comparar.
+export const precoLongeDaReferencia = (preco: number, referencia: number): boolean =>
+  referencia > 0 && (preco > referencia * 10 || preco < referencia / 10)
