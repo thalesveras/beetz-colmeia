@@ -7,6 +7,7 @@ import {
 import type { DexEventOption, ParsedSalesLine } from '../../lib/dataService'
 import type { EventSalesImport, EventSalesLine, Product } from '../../lib/types'
 import { useAuth } from '../../contexts/AuthContext'
+import AvisoBaixaPendente, { useBaixaPendente } from './BaixaPendente'
 
 const inputClass = 'border border-beetz-dark/15 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-beetz-yellow'
 
@@ -198,6 +199,7 @@ interface SalesReportCardProps {
 
 export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: SalesReportCardProps) {
   const { userId } = useAuth()
+  const baixa = useBaixaPendente(eventId, kind)
   const [imports, setImports] = useState<EventSalesImport[]>([])
   const [lines, setLines] = useState<EventSalesLine[]>([])
   const [products, setProducts] = useState<Product[]>([])
@@ -243,6 +245,7 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
       // regra do oficial resolve versões — escolher dia era um campo a mais
       // pra errar.
       const imp = await createEventSalesImport(eventId, { report_date: new Date().toISOString().slice(0, 10), file_name: file.name }, parsed, userId, kind)
+      const contaFeita = await baixa.rodar('O relatório foi salvo', kind === 'vendas' ? 'tudo' : 'semEstoque')
       // Se este upload cobriu anteriores (relatório cumulativo mais completo),
       // avisa que ele virou o oficial.
       const imps = await listEventSalesImports(eventId)
@@ -251,7 +254,7 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
         cobertos > 0
           ? `Este upload é o oficial agora: cobre e substitui ${cobertos} anterior${cobertos > 1 ? 'es' : ''} — a conta usa só o mais completo.`
           : null,
-        kind === 'vendas'
+        kind === 'vendas' && contaFeita
           ? 'Os produtos vinculados tiveram baixa automática no estoque do evento (a baixa acompanha sempre o relatório oficial — nunca duplica).'
           : null
       ].filter(Boolean).join(' ') || null)
@@ -268,9 +271,15 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
   async function handleDeleteImport(id: string) {
     if (confirmDeleteId !== id) { setConfirmDeleteId(id); return }
     setConfirmDeleteId(null)
-    await deleteEventSalesImport(id)
-    await load()
-    onSynced?.()
+    setError(null)
+    try {
+      await deleteEventSalesImport(id)
+      await baixa.rodar('O relatório foi excluído', 'tudo')
+      await load()
+      onSynced?.()
+    } catch (e: any) {
+      setError(e?.message ?? 'Não foi possível excluir o relatório.')
+    }
   }
 
   // Só linhas de uploads OFICIAIS (não substituídos por um mais completo)
@@ -316,11 +325,12 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
     if (Object.keys(scores).length === 0) setInfo('Nenhuma sugestão confiável — vincule na mão os que faltam.')
   }
 
-  // Aplica todas as sugestões revisadas de uma vez (sequencial: cada vínculo
-  // grava o alias e re-sincroniza o Vendido).
+  // Aplica todas as sugestões revisadas de uma vez e refaz a conta no fim, uma
+  // vez só. Se um vínculo falha no meio, os que já gravaram entram na conta.
   async function applyAllSuggestions() {
     setApplyingAll(true)
     setError(null)
+    let vinculados = 0
     try {
       for (const [key, u] of unmapped) {
         if (suggested[key] == null) continue
@@ -328,12 +338,20 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
         if (!productId) continue
         const units = Number((mapUnits[key] ?? '1').replace(',', '.')) || 1
         await mapPosNameToProduct(eventId, u.name, productId, units)
+        vinculados++
       }
       setSuggested({})
-      await load()
-      onSynced?.()
     } catch (e: any) {
       setError(e?.message ?? 'Não foi possível aplicar as sugestões.')
+    }
+    try {
+      if (vinculados > 0) {
+        await baixa.rodar('Os vínculos foram salvos', 'tudo')
+        await load()
+        onSynced?.()
+      }
+    } catch (e: any) {
+      setError(e?.message ?? 'Não foi possível carregar de novo.')
     } finally {
       setApplyingAll(false)
     }
@@ -346,6 +364,7 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
     setMappingKey(key)
     try {
       await mapPosNameToProduct(eventId, originalName, productId, units)
+      await baixa.rodar('O vínculo foi salvo', 'tudo')
       // Sai da lista de sugestões pendentes — o contador do "Vincular todas"
       // fica honesto.
       setSuggested((prev) => {
@@ -481,6 +500,7 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
         { report_date: hojeLocal, file_name: `Dex API${nomeDex ? ` — ${nomeDex}` : ''}` },
         parsed, userId, kind
       )
+      await baixa.rodar('O relatório foi salvo', kind === 'vendas' ? 'tudo' : 'semEstoque')
       const imps = await listEventSalesImports(eventId)
       const cobertos = imps.filter((i) => i.superseded_by === imp.id).length
       setInfo(cobertos > 0
@@ -621,6 +641,9 @@ export default function SalesReportCard({ eventId, kind = 'vendas', onSynced }: 
       </div>
 
       {error && <p className="text-sm text-red-300 bg-red-500/20 border border-red-400/30 rounded-xl px-3 py-2 mt-3">{error}</p>}
+      <div className="mt-3 empty:hidden">
+        <AvisoBaixaPendente baixa={baixa} onFeita={() => { load(); onSynced?.() }} />
+      </div>
       {info && <p className="text-sm text-beetz-yellow bg-beetz-yellow/10 border border-beetz-yellow/30 rounded-xl px-3 py-2 mt-3">{info}</p>}
 
       {imports.length > 0 && (

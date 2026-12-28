@@ -2577,14 +2577,47 @@ export async function createEventSalesImport(
     throw linesErr
   }
   // Upload mais novo e mais completo vira o OFICIAL: os que ele cobre saem da
-  // conta. Só depois as somas são recalculadas.
-  await supersedeCoveredImports(eventId, (imp as EventSalesImport).id).catch(() => 0)
-  // Linhas que já chegaram mapeadas (alias) alimentam as somas na hora.
-  await syncSoldQuantitiesFromPdv(eventId).catch(() => 0)
-  await syncProductionConsumptionFromPdv(eventId).catch(() => 0)
-  // Vendas oficiais dão baixa automática no ESTOQUE DO EVENTO.
-  if (kind === 'vendas') await syncStockFromPdv(eventId, importedBy).catch(() => 0)
+  // conta. Se isso falhar, o antigo e o novo contariam juntos (venda em
+  // dobro), então a importação inteira é desfeita e o erro aparece. Quem o
+  // novo já tinha coberto volta sozinho (superseded_by on delete set null).
+  try {
+    await supersedeCoveredImports(eventId, (imp as EventSalesImport).id)
+  } catch (e) {
+    await supabase.from('event_sales_imports').delete().eq('id', (imp as EventSalesImport).id)
+    throw e
+  }
   return imp as EventSalesImport
+}
+
+// Refaz as contas que dependem do vendido. Importar relatório, excluir
+// relatório e vincular nome SÓ gravam: quem chama roda isto logo depois e
+// mostra o erro com "tentar de novo". Antes cada passo tinha um .catch(() => 0)
+// e a baixa que falhava sumia sem ninguém saber. Tudo aqui é refeito do zero,
+// então repetir nunca duplica.
+//   estoque    = só a baixa no estoque do evento
+//   semEstoque = Vendido e Consumo (relatório de Produção não baixa estoque)
+//   tudo       = os três
+export type ContaDoVendido = 'estoque' | 'semEstoque' | 'tudo'
+export async function refazerContaDoVendido(
+  eventId: string, createdBy: string | null, parte: ContaDoVendido
+): Promise<void> {
+  const passos: (() => Promise<number>)[] = []
+  if (parte !== 'estoque') passos.push(() => syncSoldQuantitiesFromPdv(eventId), () => syncProductionConsumptionFromPdv(eventId))
+  if (parte !== 'semEstoque') passos.push(() => syncStockFromPdv(eventId, createdBy))
+  // Um passo que falha não segura os outros; o primeiro erro é o que aparece.
+  let erro: unknown = null
+  for (const passo of passos) {
+    try { await passo() } catch (e) { erro = erro ?? e }
+  }
+  if (erro) throw erro
+}
+
+// Erro do banco ou da rede em palavras de gente, pra caber numa frase.
+export function motivoDaFalha(e: unknown): string {
+  const msg = String((e as { message?: string } | null)?.message ?? '').trim()
+  if (/failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(msg)) return 'sem conexão com a internet'
+  if (/row-level security|permission denied/i.test(msg)) return 'sua conta não tem permissão pra mexer no estoque'
+  return msg.replace(/\.$/, '') || 'erro desconhecido'
 }
 
 // O relatório do PDV é CUMULATIVO: o export das 2h contém o das 23h. Regra do
@@ -2622,26 +2655,20 @@ async function supersedeCoveredImports(eventId: string, newImportId: string): Pr
     if (coberto && novo.total >= antigo.total) {
       const { error } = await supabase.from('event_sales_imports')
         .update({ superseded_by: newImportId }).eq('id', old.id)
-      if (!error) superseded++
+      if (error) throw error
+      superseded++
     }
   }
   return superseded
 }
 
+// Import excluído = aquele relatório sai das somas. Se ele era o oficial, os
+// que ele cobria voltam sozinhos (FK superseded_by on delete set null). Quem
+// chama roda refazerContaDoVendido em seguida.
 export async function deleteEventSalesImport(id: string): Promise<void> {
   if (isDemoMode) return
-  const { data } = await supabase.from('event_sales_imports').select('event_id').eq('id', id).single()
-  const eventId = (data as { event_id: string } | null)?.event_id
   const { error } = await supabase.from('event_sales_imports').delete().eq('id', id)
   if (error) throw error
-  // Import excluído = aquele relatório sai das somas na hora (Vendido e
-  // Consumo). Se ele era o oficial, os que ele cobria voltam sozinhos
-  // (FK superseded_by on delete set null).
-  if (eventId) {
-    await syncSoldQuantitiesFromPdv(eventId).catch(() => 0)
-    await syncProductionConsumptionFromPdv(eventId).catch(() => 0)
-    await syncStockFromPdv(eventId, null).catch(() => 0)
-  }
 }
 
 // ---------- Baixa automática do PDV no estoque do evento ----------
@@ -2655,11 +2682,24 @@ export const PDV_BAIXA_NOTA = 'Baixa automática do PDV (vendas oficiais)'
 export const VENDIDO_BAIXA_NOTA = 'Baixa automática do vendido informado (aba Produtos)'
 export async function syncStockFromPdv(eventId: string, createdBy: string | null): Promise<number> {
   if (isDemoMode) return 0
+  // Dois celulares salvando juntos liam o mesmo retrato e lançavam a baixa duas
+  // vezes. Por isso, quem mexeu confere: refaz a conta com o que está no banco
+  // agora. O último a gravar enxerga a repetida e cancela a que sobra.
+  let total = 0
+  for (let volta = 0; volta < 3; volta++) {
+    const r = await passadaDaBaixa(eventId, createdBy)
+    total = r.total
+    if (!r.mexeu) break
+  }
+  return total
+}
+
+async function passadaDaBaixa(eventId: string, createdBy: string | null): Promise<{ total: number; mexeu: boolean }> {
   const { data: locData, error: locErr } = await supabase.from('stock_locations')
     .select('id').eq('event_id', eventId).limit(1)
   if (locErr) throw locErr
   const loc = (locData ?? [])[0] as { id: string } | undefined
-  if (!loc) return 0
+  if (!loc) return { total: 0, mexeu: false }
 
   const [imports, lines] = await Promise.all([listEventSalesImports(eventId), listEventSalesLines(eventId)])
   const oficiais = new Set(imports.filter((i) => !i.superseded_by && (i.kind ?? 'vendas') === 'vendas').map((i) => i.id))
@@ -2699,25 +2739,23 @@ export async function syncStockFromPdv(eventId: string, createdBy: string | null
   // linhas canceladas em uma tarde e as telas do evento (que leem até 1.000
   // linhas) pararam de enxergar as entradas. Agora: baixa que já está certa
   // fica como está; só a que mudou é cancelada e relançada.
-  const { data: vigentes, error: vigErr } = await supabase.from('stock_movements')
+  // A ordem é fixa pra dois celulares conferindo juntos manterem a mesma linha.
+  const lerVigentes = () => supabase.from('stock_movements')
     .select('id, product_id, quantity, notes')
     .eq('stock_location_id', loc.id).eq('movement_type', 'Saída').eq('status', 'Ativo')
     .in('notes', [PDV_BAIXA_NOTA, VENDIDO_BAIXA_NOTA])
+    .order('created_at').order('id')
+  const { data: vigentes, error: vigErr } = await lerVigentes()
   if (vigErr) throw vigErr
   const atuais = (vigentes ?? []) as { id: string; product_id: string; quantity: number; notes: string }[]
   const jaCerto = new Set<string>()
-  const cancelar: string[] = []
+  let cancelar: { id: string; product_id: string }[] = []
   for (const m of atuais) {
-    const certo = m.notes === nota && Number(m.quantity) === esperado.get(m.product_id) && !jaCerto.has(m.product_id)
+    const certo = m.notes === nota && !jaCerto.has(m.product_id)
+      && Math.abs(Number(m.quantity) - (esperado.get(m.product_id) ?? 0)) < 1e-6
     if (certo) jaCerto.add(m.product_id)
-    else cancelar.push(m.id)
+    else cancelar.push(m)
   }
-  if (cancelar.length) {
-    const { error: offErr } = await supabase.from('stock_movements')
-      .update({ status: 'Cancelado' }).in('id', cancelar)
-    if (offErr) throw offErr
-  }
-
   const rows: NewStockMovementInput[] = Array.from(esperado.entries())
     .filter(([product_id]) => !jaCerto.has(product_id))
     .map(([product_id, quantity]) => ({
@@ -2729,8 +2767,31 @@ export async function syncStockFromPdv(eventId: string, createdBy: string | null
       notes: nota,
       created_by: createdBy
     }))
-  if (rows.length) await createStockMovementsBulk(rows)
-  return esperado.size
+
+  try {
+    if (cancelar.length) {
+      const { data: canceladas, error: offErr } = await supabase.from('stock_movements')
+        .update({ status: 'Cancelado' }).in('id', cancelar.map((m) => m.id)).eq('status', 'Ativo')
+        .select('id, product_id')
+      if (offErr) throw offErr
+      // Só o que ESTA passada cancelou pode voltar se o lançamento falhar.
+      cancelar = (canceladas ?? []) as { id: string; product_id: string }[]
+    }
+    if (rows.length) await createStockMovementsBulk(rows)
+  } catch (e) {
+    // Falhou no meio: as baixas de antes voltam, pro evento não ficar sem
+    // nenhuma. Produto que já tem baixa valendo fica de fora (a resposta pode
+    // ter se perdido depois de gravar, ou outro celular lançou), senão contaria
+    // em dobro. Sem rede nem pra isso, tentar de novo refaz a conta inteira.
+    const { data: agora, error: agoraErr } = await lerVigentes()
+    if (!agoraErr) {
+      const comBaixa = new Set(((agora ?? []) as { product_id: string }[]).map((m) => m.product_id))
+      const voltar = cancelar.filter((m) => !comBaixa.has(m.product_id)).map((m) => m.id)
+      if (voltar.length) await supabase.from('stock_movements').update({ status: 'Ativo' }).in('id', voltar)
+    }
+    throw e
+  }
+  return { total: esperado.size, mexeu: cancelar.length > 0 || rows.length > 0 }
 }
 
 // O elo que dispensa digitação: soma TODAS as linhas mapeadas do PDV por
@@ -2796,7 +2857,8 @@ export async function syncSoldQuantitiesFromPdv(eventId: string): Promise<number
         producer_percent: pctProdutor, sold_quantity: qtyR,
         notes: 'Criado pelo relatório da máquina (PDV)'
       })
-      if (!error) updated++
+      if (error) throw error
+      updated++
     }
   }
   return updated
@@ -2863,14 +2925,16 @@ export async function syncProductionConsumptionFromPdv(eventId: string): Promise
       if (atual.quantity !== qty || atual.unit_cost !== unit || atual.product_id !== g.product_id) {
         const { error } = await supabase.from('production_consumption')
           .update({ quantity: qty, unit_cost: unit, product_id: g.product_id }).eq('id', atual.id)
-        if (!error) changed++
+        if (error) throw error
+        changed++
       }
     } else {
       const { error } = await supabase.from('production_consumption').insert({
         event_id: eventId, product_id: g.product_id, quantity: qty, unit_cost: custo ?? 0,
         notes: tag(key), created_by: uid, pos_synced: true
       })
-      if (!error) changed++
+      if (error) throw error
+      changed++
     }
   }
 
@@ -2890,7 +2954,9 @@ export async function syncProductionConsumptionFromPdv(eventId: string): Promise
 
 // Vincular nome da máquina → produto: grava a memória global (alias) e
 // atualiza as linhas DESTE evento com o mesmo nome. Outros eventos não são
-// tocados — histórico é histórico.
+// tocados — histórico é histórico. Vínculo novo = venda que estava órfã entra
+// nas somas e na baixa: quem chama roda refazerContaDoVendido em seguida (uma
+// vez só, mesmo vinculando vários nomes).
 export async function mapPosNameToProduct(
   eventId: string, posName: string, productId: string, unitsPerSale: number
 ): Promise<void> {
@@ -2910,10 +2976,6 @@ export async function mapPosNameToProduct(
       .update({ product_id: productId, units_per_sale: unitsPerSale }).in('id', ids)
     if (updErr) throw updErr
   }
-  // Vínculo novo = vendas que estavam órfãs entram nas somas (Vendido e/ou
-  // Consumo da produção, conforme o tipo dos relatórios do evento).
-  await syncSoldQuantitiesFromPdv(eventId).catch(() => 0)
-  await syncProductionConsumptionFromPdv(eventId).catch(() => 0)
 }
 
 // ---------- Consumo da produção ----------
@@ -2928,6 +2990,14 @@ export async function listProductionConsumption(eventId: string): Promise<Produc
 
 // total_cost é coluna GERADA no banco (quantity × unit_cost) — nunca entra
 // no update, senão o Postgres recusa o comando inteiro.
+//
+// Consumo que baixou o estoque leva a baixa junto (produto e quantidade). Antes
+// só o consumo mudava e o estoque ficava com o número antigo. Vai a baixa
+// primeiro, depois o consumo; se o consumo não gravar, a baixa volta. As duas
+// escritas só passam se a linha ainda está como foi lida: com dois celulares
+// gravando no mesmo instante, o segundo recebe um aviso em vez de deixar o
+// consumo com um número e o estoque com outro.
+const CONSUMO_MUDOU = 'outro aparelho mudou este consumo no mesmo instante. Salve de novo pra valer o seu número'
 export async function updateProductionConsumption(
   id: string,
   patch: Partial<Pick<ProductionConsumption, 'product_id' | 'quantity' | 'unit_cost' | 'notes'>>
@@ -2940,10 +3010,59 @@ export async function updateProductionConsumption(
     demoState.productionConsumption[idx] = merged
     return merged
   }
-  const { data, error } = await supabase
-    .from('production_consumption').update(patch).eq('id', id).select().single()
-  if (error) throw error
-  return data as ProductionConsumption
+  type Ponta = { product_id: string; quantity: number }
+  const { data: antes, error: lerErr } = await supabase.from('production_consumption')
+    .select('product_id, quantity, stock_movement_id').eq('id', id).single()
+  if (lerErr) throw lerErr
+  const era = antes as Ponta & { stock_movement_id: string | null }
+  const novo: Ponta = { product_id: patch.product_id ?? era.product_id, quantity: patch.quantity ?? era.quantity }
+
+  let desfazerBaixa: (() => Promise<boolean>) | null = null
+  let erro: unknown = null
+  if (era.stock_movement_id && (patch.product_id !== undefined || patch.quantity !== undefined)) {
+    const { data: movData, error: movLerErr } = await supabase.from('stock_movements')
+      .select('id, product_id, quantity, status').eq('id', era.stock_movement_id).maybeSingle()
+    if (movLerErr) throw movLerErr
+    const mov = movData as (Ponta & { id: string; status: string }) | null
+    // O banco não aceita movimento de quantidade 0: zerar o consumo cancela a
+    // baixa, e sair do zero reativa. Baixa que alguém cancelou no Estoque com o
+    // consumo valendo foi decisão de lá e continua cancelada.
+    const alvo = mov && novo.quantity > 0
+      ? { product_id: novo.product_id, quantity: novo.quantity, status: 'Ativo' }
+      : mov && { product_id: mov.product_id, quantity: mov.quantity, status: 'Cancelado' }
+    const mudou = !!mov && !!alvo && (mov.status !== 'Cancelado' || era.quantity <= 0)
+      && (mov.product_id !== alvo.product_id || mov.quantity !== alvo.quantity || mov.status !== alvo.status)
+    if (mov && alvo && mudou) {
+      const trocar = (de: typeof alvo, para: typeof alvo) => supabase.from('stock_movements').update(para)
+        .eq('id', mov.id).eq('product_id', de.product_id).eq('quantity', de.quantity).eq('status', de.status).select('id')
+      const original = { product_id: mov.product_id, quantity: mov.quantity, status: mov.status }
+      const { data: trocadas, error: movErr } = await trocar(original, alvo)
+      if (!movErr && !trocadas?.length) throw new Error(CONSUMO_MUDOU)
+      erro = movErr
+      desfazerBaixa = async () => {
+        // A resposta pode ter se perdido com o consumo já gravado: aí as duas
+        // pontas estão iguais e não há o que voltar.
+        const { data: agora, error: agoraErr } = await supabase.from('production_consumption')
+          .select('product_id, quantity').eq('id', id).maybeSingle()
+        if (agoraErr) return false
+        const c = agora as Ponta | null
+        if (c && c.product_id === novo.product_id && c.quantity === novo.quantity) return true
+        const { error: voltaErr } = await trocar(alvo, original)
+        return !voltaErr
+      }
+    }
+  }
+
+  if (!erro) {
+    const { data, error } = await supabase.from('production_consumption').update(patch)
+      .eq('id', id).eq('product_id', era.product_id).eq('quantity', era.quantity).select().maybeSingle()
+    if (data) return data as ProductionConsumption
+    erro = error ?? new Error(CONSUMO_MUDOU)
+  }
+  if (desfazerBaixa && !(await desfazerBaixa())) {
+    throw new Error(`${motivoDaFalha(erro)}. O consumo e o estoque podem ter ficado diferentes, salve de novo pra acertar os dois`)
+  }
+  throw erro
 }
 
 // O que está NO evento, por produto: Σ Envio − Σ Devolução (movimentos
@@ -3066,13 +3185,31 @@ export async function deleteProductionConsumption(id: string): Promise<void> {
   }
   // Estorno primeiro: se o consumo tinha baixado o estoque do evento, o
   // movimento vinculado é cancelado — o saldo volta antes do registro sumir.
-  const { data: row } = await supabase.from('production_consumption').select('stock_movement_id').eq('id', id).maybeSingle()
+  // Se o registro não sair (quem não lançou nem é Diretoria não exclui, e o
+  // banco recusa calado, sem erro), a baixa volta a valer.
+  const { data: row, error: lerErr } = await supabase.from('production_consumption')
+    .select('stock_movement_id').eq('id', id).maybeSingle()
+  if (lerErr) throw lerErr
   const movId = (row as { stock_movement_id: string | null } | null)?.stock_movement_id
+  let estornou = false
   if (movId) {
-    await supabase.from('stock_movements').update({ status: 'Cancelado' }).eq('id', movId)
+    const { data: canceladas, error: movErr } = await supabase.from('stock_movements')
+      .update({ status: 'Cancelado' }).eq('id', movId).eq('status', 'Ativo').select('id')
+    if (movErr) throw movErr
+    estornou = !!canceladas?.length
   }
-  const { error } = await supabase.from('production_consumption').delete().eq('id', id)
-  if (error) throw error
+  const { data: excluidas, error } = await supabase.from('production_consumption').delete().eq('id', id).select('id')
+  if (excluidas?.length) return
+  const { data: ainda, error: aindaErr } = await supabase.from('production_consumption').select('id').eq('id', id).maybeSingle()
+  // Já não existe: a resposta se perdeu ou outro aparelho excluiu antes.
+  if (!aindaErr && !ainda) return
+  if (estornou) {
+    const { error: voltaErr } = await supabase.from('stock_movements').update({ status: 'Ativo' }).eq('id', movId)
+    if (voltaErr) {
+      throw new Error(`${motivoDaFalha(error ?? voltaErr)}. A baixa dele já saiu do estoque, tente excluir de novo`)
+    }
+  }
+  throw error ?? new Error('só quem lançou ou a Diretoria pode excluir. Nada mudou no estoque')
 }
 
 export async function createProductionConsumption(

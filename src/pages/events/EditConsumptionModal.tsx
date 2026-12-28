@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Trash2, X } from 'lucide-react'
-import { deleteProductionConsumption, updateProductionConsumption } from '../../lib/dataService'
+import { deleteProductionConsumption, motivoDaFalha, updateProductionConsumption } from '../../lib/dataService'
 import type { Product, ProductionConsumption } from '../../lib/types'
 
 // Modal de edição de um registro de consumo da produção — no padrão elegante
@@ -51,21 +51,21 @@ export default function EditConsumptionModal({ item, products, onClose, onSaved 
       onSaved()
       onClose()
     } catch (e: any) {
-      setError(e?.message ?? 'Não foi possível salvar.')
+      setError(`Não foi possível salvar: ${motivoDaFalha(e)}.`)
     } finally {
       setSaving(false)
     }
   }
 
   async function handleDelete() {
-    if (!window.confirm('Excluir este registro de consumo? O custo sai do fechamento do evento.')) return
+    if (!window.confirm('Excluir este registro de consumo? O custo sai do fechamento do evento.' + (item.stock_movement_id ? ' O que ele baixou volta pro estoque do evento.' : ''))) return
     setRemoving(true); setError(null)
     try {
       await deleteProductionConsumption(item.id)
       onSaved()
       onClose()
     } catch (e: any) {
-      setError(e?.message ?? 'Não foi possível excluir (pode ser falta de permissão).')
+      setError(`Não foi possível excluir: ${motivoDaFalha(e)}.`)
       setRemoving(false)
     }
   }
@@ -102,6 +102,10 @@ export default function EditConsumptionModal({ item, products, onClose, onSaved 
           <Field label="Observações">
             <input className={inputClass} placeholder="Ex: consumo da equipe, cortesias..." value={notes} onChange={(e) => setNotes(e.target.value)} />
           </Field>
+
+          {item.stock_movement_id && (
+            <p className="text-xs text-beetz-dark/55">Este consumo baixou o estoque do evento. Mudar produto ou quantidade muda a baixa junto.</p>
+          )}
 
           <div className="bg-beetz-gray/60 rounded-xl px-4 py-2.5 flex items-center justify-between">
             <span className="text-sm text-beetz-dark/60">Custo total</span>
