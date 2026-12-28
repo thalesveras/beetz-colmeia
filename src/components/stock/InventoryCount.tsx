@@ -3,6 +3,7 @@ import { ClipboardList, X } from 'lucide-react'
 import { createStockMovement } from '../../lib/dataService'
 import { dayInFortaleza, daysBetween, getBalancesNow, INVENTORY_NOTE_PREFIX, type PendingParty } from '../../lib/partyClosing'
 import { eventLabel } from '../../lib/eventLabel'
+import { lerContagem } from '../../lib/contagem'
 import type { Product, StockBalance, StockLocation } from '../../lib/types'
 
 interface Props {
@@ -58,8 +59,8 @@ export default function InventoryCount({ products, locations, balances, userId, 
       .map((p) => {
         const raw = counts[p.id]
         if (raw === undefined || raw.trim() === '') return null
-        const counted = Number(raw.replace(',', '.'))
-        if (Number.isNaN(counted) || counted < 0) return null
+        const counted = lerContagem(raw)
+        if (counted === null) return null
         const system = systemOf(p.id)
         return { product: p, system, counted, diff: counted - system }
       })

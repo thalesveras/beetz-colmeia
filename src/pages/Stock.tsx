@@ -19,6 +19,7 @@ import ReservationsSection from '../components/stock/ReservationsSection'
 import InventoryCount from '../components/stock/InventoryCount'
 import ProductCatalog from '../components/stock/ProductCatalog'
 import PartyClosingList from '../components/stock/PartyClosingList'
+import { lerContagem } from '../lib/contagem'
 import { dayInFortaleza, daysBetween, getBalancesNow, getLastInventoryAt, getPartySales, listPendingParties, summarizeEventStocks, type PartySales } from '../lib/partyClosing'
 import { useAuth } from '../contexts/AuthContext'
 import { canEditOwnStock, canEditStock, canManageStockCatalog, canManageUsers, canViewStockTab } from '../lib/permissions'
@@ -443,8 +444,7 @@ function StockContent() {
   const countedOf = (b: StockBalance) => {
     const raw = (turnCounts[turnKey(b)] ?? '').trim()
     if (raw === '') return b.balance
-    const n = Number(raw.replace(',', '.'))
-    return Number.isFinite(n) && n >= 0 ? n : b.balance
+    return lerContagem(raw) ?? b.balance
   }
 
   // A venda já foi baixada do estoque deste evento? Sem isso a "sobra" ainda
@@ -532,7 +532,9 @@ function StockContent() {
       }
       setTurnFromEventId(''); setTurnDest(''); setTurnCounts({})
     } catch (err) {
-      setTurnResult(err instanceof Error ? err.message : 'Erro na virada.')
+      // O erro do banco não é um Error, mas traz a mensagem que explica o motivo.
+      const motivo = (err as { message?: string } | null)?.message
+      setTurnResult(`A virada não terminou${motivo ? `: ${motivo}` : ''}. Confira os números e tente de novo.`)
     }
     // Recarrega mesmo no erro: se algum ajuste entrou, a tela precisa mostrar o
     // saldo de agora pra próxima tentativa partir do número certo. O botão só
@@ -1303,7 +1305,7 @@ function StockContent() {
                     {(eventLeftovers.get(turnFromEventId) ?? []).map((b) => {
                       const k = `${b.product_id}:${b.stock_location_id}`
                       const digitado = (turnCounts[k] ?? '').trim()
-                      const difere = digitado !== '' && Number(digitado.replace(',', '.')) !== b.balance
+                      const difere = digitado !== '' && countedOf(b) !== b.balance
                       return (
                         <div
                           key={k}
