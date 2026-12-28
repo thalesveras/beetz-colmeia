@@ -9,6 +9,7 @@ import type { EventStockLine } from '../../lib/dataService'
 import type { EventProduct, EventSalesImport, EventSalesLine, Product } from '../../lib/types'
 import AvisoBaixaPendente, { useBaixaPendente } from './BaixaPendente'
 import SalesReportCard from './SalesReportCard'
+import { lerContagem } from '../../lib/contagem'
 
 const inputClass = 'w-full border border-beetz-dark/15 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-beetz-yellow'
 
@@ -587,7 +588,7 @@ function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, p
   onSaved: () => void
 }) {
   const [quantity, setQuantity] = useState(String(item.quantity))
-  const [soldQty, setSoldQty] = useState(item.sold_quantity != null ? String(item.sold_quantity) : '')
+  const [soldQty, setSoldQty] = useState(item.sold_quantity != null ? String(item.sold_quantity).replace('.', ',') : '')
   const [unitPrice, setUnitPrice] = useState(String(item.unit_price))
   const [salePrice, setSalePrice] = useState(item.sale_price != null ? String(item.sale_price) : '')
   const [producerPercent, setProducerPercent] = useState(
@@ -600,13 +601,15 @@ function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, p
   const [error, setError] = useState<string | null>(null)
 
   const qty = parseNum(quantity)
-  const sold = soldQty.trim() ? parseNum(soldQty) : null
+  const sold = soldQty.trim() ? lerContagem(soldQty) : null
   const cost = parseNum(unitPrice)
   const sale = salePrice.trim() ? parseNum(salePrice) : null
   const pct = producerPercent.trim() ? parseNum(producerPercent) : null
   const econ = lineEconomics(sold, cost, sale, pct)
 
   async function handleSave() {
+    // Texto que não é número não pode virar "sem vendido" e apagar a baixa.
+    if (soldQty.trim() && sold === null) { setError('Não entendi o vendido. Digite só o número, como 1.450 ou 2,5.'); return }
     setSaving(true); setError(null)
     try {
       await updateEventProduct(item.id, {
