@@ -4,6 +4,7 @@ import { AlertTriangle, Minus, Plus, Search, X } from 'lucide-react'
 import { useAuth } from '../../contexts/AuthContext'
 import { canAddExpense } from '../../lib/permissions'
 import { createExpense, createStockMovement, isPositiveMovementType, listEvents, listProducts, listStockLocations, transferStock } from '../../lib/dataService'
+import { converterPrecoFardo, numeroParaCampo, parseNumeroBR } from '../../lib/numeroBR'
 import { enviosRepetidos, quandoFoi, saidasNegativas, saldosDoEstoque, type EnvioRepetido, type SaldoPorProduto } from '../../lib/saidaEstoque'
 import type { EventItem, MovementType, Product, StockLocation } from '../../lib/types'
 
@@ -101,7 +102,6 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
   const isOutgoing = isTransfer || !isPositiveMovementType(movementType as MovementType)
 
   const nomeProduto = (id: string) => products.find((p) => p.id === id)?.name ?? 'produto'
-  const parseCost = (c: string) => Number(c.replace(',', '.')) || 0
 
   // Busca doma o dropdown gigante: digitou "vodka" acha as vodkas, e BIPOU o
   // código de barras (leitor ou dedo) acha o produto na hora. O produto já
@@ -126,14 +126,19 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
   const itemAtualEfetivo = (): ItemCesta => ({
     productId,
     quantity: Math.round(quantity * fatorFardo * 100) / 100,
-    unitCost: emFardos && upp > 1 && unitCost.trim()
-      ? String(Math.round((parseCost(unitCost) / upp) * 10000) / 10000)
-      : unitCost
+    unitCost: fatorFardo > 1 ? converterPrecoFardo(unitCost, upp, false) : unitCost
   })
+  // O preço do campo acompanha a troca: o custo de referência vem por unidade,
+  // e sem converter ele era dividido pelo fardo de novo na hora de gravar.
+  function trocarFardo(paraFardos: boolean) {
+    if (paraFardos === emFardos) return
+    setEmFardos(paraFardos)
+    setUnitCost((c) => converterPrecoFardo(c, upp, paraFardos))
+  }
 
   // Compra sem preço não existe mais: sem preço o estoque não vale dinheiro.
   // O campo chega pré-preenchido com o custo de referência do produto.
-  const itemAtualValido = !!productId && quantity > 0 && (movementType !== 'Compra' || parseCost(unitCost) > 0)
+  const itemAtualValido = !!productId && quantity > 0 && (movementType !== 'Compra' || parseNumeroBR(unitCost) > 0)
   // A sessão soma a cesta + o que está preenchido agora ("esqueci de apertar
   // adicionar" não pode engolir o último item na hora de registrar).
   const itensDaSessao = useMemo(() => {
@@ -190,7 +195,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
     return saldoOk && (repetidosAgora.length === 0 || chaveDe(repetidosAgora) === outroEnvioEm)
   }
 
-  const totalCompraSessao = itensDaSessao.reduce((s, i) => s + i.quantity * parseCost(i.unitCost), 0)
+  const totalCompraSessao = itensDaSessao.reduce((s, i) => s + i.quantity * parseNumeroBR(i.unitCost), 0)
   const algumPrecoNaSessao = itensDaSessao.some((i) => i.unitCost.trim())
 
   function adicionarItem() {
@@ -220,7 +225,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
     // Trava da Compra sem preço (vale pra cesta inteira, inclusive itens
     // adicionados antes da regra existir na sessão).
     if (movementType === 'Compra') {
-      const semPreco = itens.filter((i) => !(parseCost(i.unitCost) > 0))
+      const semPreco = itens.filter((i) => !(parseNumeroBR(i.unitCost) > 0))
       if (semPreco.length > 0) {
         alert(`Compra precisa de preço em todos os itens — sem preço o estoque não vale dinheiro. Falta preço em: ${semPreco.map((i) => nomeProduto(i.productId)).join(', ')}.`)
         return
@@ -248,8 +253,8 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
           })
         } else {
           // Preço só em Compra: alimenta o custo médio (product_avg_costs) e o
-          // valor do estoque em R$. Vírgula vira ponto ("4,50" do teclado BR).
-          const parsedCost = movementType === 'Compra' && item.unitCost.trim() ? parseCost(item.unitCost) || null : null
+          // valor do estoque em R$.
+          const parsedCost = movementType === 'Compra' && item.unitCost.trim() ? parseNumeroBR(item.unitCost) || null : null
           const movement = await createStockMovement({
             product_id: item.productId,
             stock_location_id: locationId,
@@ -399,7 +404,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
                 <span className="text-xs font-bold bg-beetz-yellow/60 text-beetz-dark px-2 py-0.5 rounded-full shrink-0">{i.quantity}</span>
                 {movementType === 'Compra' && i.unitCost.trim() && (
                   <span className="text-xs text-beetz-dark/50 shrink-0 hidden sm:inline">
-                    × {parseCost(i.unitCost).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                    × {parseNumeroBR(i.unitCost).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
                   </span>
                 )}
                 <button type="button" onClick={() => setCesta((prev) => prev.filter((_, j) => j !== ix))}
@@ -427,7 +432,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
           // (ajustável) — a pessoa só digita quando o preço mudou de verdade.
           if (movementType === 'Compra') {
             const ref = products.find((p) => p.id === e.target.value)?.reference_cost
-            setUnitCost(ref != null && ref > 0 ? String(ref) : '')
+            setUnitCost(ref != null && ref > 0 ? numeroParaCampo(ref) : '')
           }
         }}>
           <option value="">{busca.trim() ? `Selecionar (${produtosFiltrados.length} na busca)...` : 'Selecionar produto...'}</option>
@@ -439,12 +444,12 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
         {upp > 1 && (
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex rounded-lg border border-beetz-dark/15 overflow-hidden text-xs">
-              <button type="button" onClick={() => setEmFardos(false)}
-                className={`px-3 py-1.5 font-bold ${!emFardos ? 'bg-beetz-dark text-white' : 'text-beetz-dark/50'}`}>
+              <button type="button" onClick={() => trocarFardo(false)}
+                className={`px-3 min-h-[40px] font-bold ${!emFardos ? 'bg-beetz-dark text-white' : 'text-beetz-dark/50'}`}>
                 Unidades
               </button>
-              <button type="button" onClick={() => setEmFardos(true)}
-                className={`px-3 py-1.5 font-bold ${emFardos ? 'bg-beetz-dark text-white' : 'text-beetz-dark/50'}`}>
+              <button type="button" onClick={() => trocarFardo(true)}
+                className={`px-3 min-h-[40px] font-bold ${emFardos ? 'bg-beetz-dark text-white' : 'text-beetz-dark/50'}`}>
                 Fardos de {upp}
               </button>
             </div>
@@ -452,7 +457,7 @@ export default function StockMovementForm({ fixedEventId, onSaved }: Props) {
               <span className="text-xs font-semibold text-beetz-dark/60">
                 = {Math.round(quantity * upp * 100) / 100} unidades
                 {movementType === 'Compra' && unitCost.trim()
-                  ? ` · ${(parseCost(unitCost) / upp).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}/un`
+                  ? ` · ${(parseNumeroBR(unitCost) / upp).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}/un`
                   : ''}
               </span>
             )}
