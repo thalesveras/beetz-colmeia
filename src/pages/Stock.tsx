@@ -18,6 +18,7 @@ import ProductTimeline from '../components/stock/ProductTimeline'
 import ReservationsSection from '../components/stock/ReservationsSection'
 import InventoryCount from '../components/stock/InventoryCount'
 import ProductCatalog from '../components/stock/ProductCatalog'
+import PurchasesToReceive from '../components/stock/PurchasesToReceive'
 import { useAuth } from '../contexts/AuthContext'
 import { canEditOwnStock, canEditStock, canManageStockCatalog, canManageUsers, canViewStockTab } from '../lib/permissions'
 
@@ -624,6 +625,8 @@ function StockContent() {
           events={events} profiles={profiles} onClose={() => setTimelineProduct(null)}
         />
       )}
+
+      {tab === 'movimentacoes' && <PurchasesToReceive products={products} locations={locations} events={events} balances={balances} onReceived={load} />}
 
       {loading ? (
         <p className="text-beetz-dark/50">Carregando...</p>
