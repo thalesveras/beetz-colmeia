@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, useSearchParams, Link } from 'react-router-dom'
 import {
   addEventMember, countPendingExpenses, getEventById, listEventMembers,
   listEventStaffingApplications, listEventStaffingRequirements, listProfilesLite,
@@ -60,7 +60,11 @@ export default function EventDetail() {
   const [roleInput, setRoleInput] = useState('')
   const [requestRole, setRequestRole] = useState('')
   const [requesting, setRequesting] = useState(false)
-  const [activeTab, setActiveTab] = useState<TabKey>('resumo')
+  // /eventos/{id}?aba=produtos abre direto na aba (atalho que vem do Estoque).
+  const [searchParams] = useSearchParams()
+  // Aba que não existe ou que a pessoa não pode ver cai na primeira.
+  const [pickedTab, setActiveTab] = useState<string | null>(() => searchParams.get('aba'))
+  const activeTab: TabKey = tabs.find((t) => t.key === pickedTab)?.key ?? tabs[0].key
   const [pendingStaffing, setPendingStaffing] = useState(0)
   const [pendingExpenses, setPendingExpenses] = useState(0)
   // Se o evento tem vagas, o caminho é se candidatar a uma delas; o campo de
@@ -220,7 +224,7 @@ export default function EventDetail() {
             canCashier={canViewCashierTab(accessRole)}
             canStock={canViewStockTab(accessRole)}
             canFinance={canViewFinancialSummary(accessRole)}
-            onNavigate={(t) => setActiveTab(t as TabKey)}
+            onNavigate={setActiveTab}
           />
 
           {canViewFinancialSummary(accessRole) && (
