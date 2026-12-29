@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Trash2, X } from 'lucide-react'
-import { deleteProductionConsumption, updateProductionConsumption } from '../../lib/dataService'
+import { deleteProductionConsumption, motivoDaFalha, updateProductionConsumption } from '../../lib/dataService'
 import type { Product, ProductionConsumption } from '../../lib/types'
 
 // Modal de edição de um registro de consumo da produção — no padrão elegante
@@ -34,38 +34,44 @@ export default function EditConsumptionModal({ item, products, onClose, onSaved 
   const [removing, setRemoving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  // Campos que uma tentativa que falhou pode ter gravado: vão de novo mesmo que
+  // a pessoa volte ao número de antes.
+  const tentados = useRef(new Set<string>())
+
   const parsedQty = Number(quantity.replace(',', '.')) || 0
   const parsedCost = Number(unitCost.replace(',', '.')) || 0
   const total = parsedQty * parsedCost
 
   async function handleSave() {
     if (!productId || parsedQty <= 0) { setError('Confira produto e quantidade.'); return }
+    // Vai só o que mudou: trocar a observação não mexe na baixa do estoque.
+    const antes = { product_id: item.product_id, quantity: item.quantity, unit_cost: item.unit_cost, notes: item.notes ?? null }
+    const agora = { product_id: productId, quantity: parsedQty, unit_cost: parsedCost, notes: notes.trim() || null }
+    const patch = Object.fromEntries((Object.keys(agora) as (keyof typeof agora)[])
+      .filter((k) => agora[k] !== antes[k] || tentados.current.has(k)).map((k) => [k, agora[k]]))
+    if (Object.keys(patch).length === 0) { onClose(); return }
+    Object.keys(patch).forEach((k) => tentados.current.add(k))
     setSaving(true); setError(null)
     try {
-      await updateProductionConsumption(item.id, {
-        product_id: productId,
-        quantity: parsedQty,
-        unit_cost: parsedCost,
-        notes: notes.trim() || null
-      })
+      await updateProductionConsumption(item.id, patch)
       onSaved()
       onClose()
     } catch (e: any) {
-      setError(e?.message ?? 'Não foi possível salvar.')
+      setError(`Não foi possível salvar: ${motivoDaFalha(e)}.`)
     } finally {
       setSaving(false)
     }
   }
 
   async function handleDelete() {
-    if (!window.confirm('Excluir este registro de consumo? O custo sai do fechamento do evento.')) return
+    if (!window.confirm('Excluir este registro de consumo? O custo sai do fechamento do evento.' + (item.stock_movement_id ? ' O que ele baixou volta pro estoque do evento.' : ''))) return
     setRemoving(true); setError(null)
     try {
       await deleteProductionConsumption(item.id)
       onSaved()
       onClose()
     } catch (e: any) {
-      setError(e?.message ?? 'Não foi possível excluir (pode ser falta de permissão).')
+      setError(`Não foi possível excluir: ${motivoDaFalha(e)}.`)
       setRemoving(false)
     }
   }
@@ -102,6 +108,10 @@ export default function EditConsumptionModal({ item, products, onClose, onSaved 
           <Field label="Observações">
             <input className={inputClass} placeholder="Ex: consumo da equipe, cortesias..." value={notes} onChange={(e) => setNotes(e.target.value)} />
           </Field>
+
+          {item.stock_movement_id && (
+            <p className="text-xs text-beetz-dark/55">Este consumo baixou o estoque do evento. Mudar produto ou quantidade muda a baixa junto.</p>
+          )}
 
           <div className="bg-beetz-gray/60 rounded-xl px-4 py-2.5 flex items-center justify-between">
             <span className="text-sm text-beetz-dark/60">Custo total</span>

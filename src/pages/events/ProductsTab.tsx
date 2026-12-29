@@ -3,11 +3,13 @@ import { Plus, Trash2, X } from 'lucide-react'
 import {
   createEventProduct, deleteEventProduct, getEventStockByProduct, getProductAvgCosts,
   listEventProducts, listEventSalesImports, listEventSalesLines, listProducts,
-  propagateEventProductCostToMovements, syncStockFromPdv, updateEventProduct
+  propagateEventProductCostToMovements, updateEventProduct
 } from '../../lib/dataService'
 import type { EventStockLine } from '../../lib/dataService'
 import type { EventProduct, EventSalesImport, EventSalesLine, Product } from '../../lib/types'
+import AvisoBaixaPendente, { useBaixaPendente } from './BaixaPendente'
 import SalesReportCard from './SalesReportCard'
+import { lerContagem } from '../../lib/contagem'
 
 const inputClass = 'w-full border border-beetz-dark/15 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-beetz-yellow'
 
@@ -56,6 +58,7 @@ export default function ProductsTab({ eventId, defaultProducerPercent }: {
   const [showForm, setShowForm] = useState(false)
   const [saving, setSaving] = useState(false)
   const [selected, setSelected] = useState<EventProduct | null>(null)
+  const baixa = useBaixaPendente(eventId, 'produtos')
   // Pontes: estoque do evento (líquido por produto) e vendas da máquina
   // (relatório do PDV mapeado) — viram dicas com botão "Usar" no modal.
   const [stockLines, setStockLines] = useState<EventStockLine[]>([])
@@ -295,6 +298,8 @@ export default function ProductsTab({ eventId, defaultProducerPercent }: {
           <Plus size={16} /> Novo produto
         </button>
       </div>
+
+      <AvisoBaixaPendente baixa={baixa} onFeita={load} />
 
       {/* As VENDAS DO EVENTO calculadas pelos produtos: Σ vendido × preço de
           venda. Entrada é outra coluna da vida — o custo do que entrou. */}
@@ -559,6 +564,7 @@ export default function ProductsTab({ eventId, defaultProducerPercent }: {
           stockNet={stockNetByProduct.get(selected.product_id) ?? null}
           posSold={posSoldByProduct.get(selected.product_id) ?? null}
           onClose={() => setSelected(null)}
+          onBaixar={(salvo) => baixa.rodar(salvo, 'estoque')}
           onSaved={() => { setSelected(null); load() }}
         />
       )}
@@ -569,17 +575,20 @@ export default function ProductsTab({ eventId, defaultProducerPercent }: {
 // Modal padrão da casa: ENTROU (das movimentações) e VENDIDO (informado) são
 // campos separados — a conta é sobre o vendido. As duas pontes viram dicas
 // com "Usar": o estoque do evento sugere a entrada, a máquina sugere a venda.
-function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, posSold, onClose, onSaved }: {
+function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, posSold, onClose, onBaixar, onSaved }: {
   item: EventProduct
   name: string
   defaultProducerPercent: number | null
   stockNet: number | null
   posSold: number | null
   onClose: () => void
+  // Baixa o estoque e nunca lança: se falhar, o aviso com o "tentar de novo"
+  // fica na aba (o que foi salvo aqui continua salvo).
+  onBaixar: (salvo: string) => Promise<boolean>
   onSaved: () => void
 }) {
   const [quantity, setQuantity] = useState(String(item.quantity))
-  const [soldQty, setSoldQty] = useState(item.sold_quantity != null ? String(item.sold_quantity) : '')
+  const [soldQty, setSoldQty] = useState(item.sold_quantity != null ? String(item.sold_quantity).replace('.', ',') : '')
   const [unitPrice, setUnitPrice] = useState(String(item.unit_price))
   const [salePrice, setSalePrice] = useState(item.sale_price != null ? String(item.sale_price) : '')
   const [producerPercent, setProducerPercent] = useState(
@@ -592,13 +601,15 @@ function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, p
   const [error, setError] = useState<string | null>(null)
 
   const qty = parseNum(quantity)
-  const sold = soldQty.trim() ? parseNum(soldQty) : null
+  const sold = soldQty.trim() ? lerContagem(soldQty) : null
   const cost = parseNum(unitPrice)
   const sale = salePrice.trim() ? parseNum(salePrice) : null
   const pct = producerPercent.trim() ? parseNum(producerPercent) : null
   const econ = lineEconomics(sold, cost, sale, pct)
 
   async function handleSave() {
+    // Texto que não é número não pode virar "sem vendido" e apagar a baixa.
+    if (soldQty.trim() && sold === null) { setError('Não entendi o vendido. Digite só o número, como 1.450 ou 2,5.'); return }
     setSaving(true); setError(null)
     try {
       await updateEventProduct(item.id, {
@@ -619,7 +630,7 @@ function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, p
       // Vendido informado baixa o estoque do evento (quando não há relatório
       // do PDV) — é o que faz a sobra da virada ser a sobra de verdade.
       if (sold !== (item.sold_quantity ?? null)) {
-        await syncStockFromPdv(item.event_id, null).catch(() => 0)
+        await onBaixar('O vendido foi salvo')
       }
       onSaved()
     } catch (e: any) {
@@ -632,7 +643,7 @@ function EditEventProductModal({ item, name, defaultProducerPercent, stockNet, p
     setSaving(true); setError(null)
     try {
       await deleteEventProduct(item.id)
-      if ((item.sold_quantity ?? 0) > 0) await syncStockFromPdv(item.event_id, null).catch(() => 0)
+      if ((item.sold_quantity ?? 0) > 0) await onBaixar('O produto foi excluído')
       onSaved()
     } catch (e: any) {
       setError(e?.message ?? 'Não foi possível excluir.')
