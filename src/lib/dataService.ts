@@ -1654,9 +1654,19 @@ export async function getStockBalances(): Promise<StockBalance[]> {
     }
     return balances
   }
-  const { data, error } = await supabase.from('stock_balances').select('*')
-  if (error) throw error
-  return data as StockBalance[]
+  return lerViewDeSaldo<StockBalance>('stock_balances')
+}
+
+// Lê a view inteira, em páginas (fetchAllPages): quando produto × local passou
+// de 1.000 linhas, saldos até da central sumiam da tela e contavam como zero.
+// A ordem fixa garante que nenhuma linha se repete ou se perde entre páginas.
+function lerViewDeSaldo<T>(view: 'stock_balances' | 'stock_available'): Promise<T[]> {
+  return fetchAllPages(async (from, to) => {
+    const { data, error } = await supabase.from(view).select('*')
+      .order('stock_location_id').order('product_id').range(from, to)
+    if (error) throw error
+    return (data ?? []) as T[]
+  })
 }
 
 // ---------- Inteligência do estoque (Fase 1) ----------
@@ -1667,9 +1677,7 @@ export async function listStockAvailability(): Promise<StockAvailable[]> {
     const balances = await getStockBalances()
     return balances.map((b) => ({ ...b, reserved: 0, available: b.balance }))
   }
-  const { data, error } = await supabase.from('stock_available').select('*')
-  if (error) throw error
-  return data as StockAvailable[]
+  return lerViewDeSaldo<StockAvailable>('stock_available')
 }
 
 export async function listProductAvgCosts(): Promise<ProductAvgCost[]> {
